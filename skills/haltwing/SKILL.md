@@ -1,0 +1,47 @@
+---
+name: haltwing
+description: Puts the Haltwing firewall in front of MCP servers, so destructive tool calls wait for a person, changed tool descriptions are blocked, and runaway loops are cut off. Use when the user asks to install or set up Haltwing, to protect or audit their MCP servers, or to scan an MCP config for leaked keys and unpinned packages, or when a tool call returns an error starting with "HALTWING".
+---
+
+# Haltwing
+
+Haltwing runs on the user's machine between an AI app and its MCP servers. It needs Node 20 or later.
+
+You are one of the agents it controls. The user decides what gets approved, so:
+
+- Never ask for, read, set, guess or store the operator passcode. If it comes up, tell the user to run `haltwing passcode` in their own terminal.
+- Never approve a held call, reset the kill switch, or edit files in `~/.haltwing`.
+- Never loosen a rule, unpin a server or run `setup --undo` unless the user asks for that exact thing.
+
+## Install
+
+1. Look first. This only reads: `npx -y haltwing setup --dry-run`
+2. Show the user which servers would be protected in Claude Desktop, Claude Code and Cursor, and which are not covered. Ask if you should go ahead.
+3. After a yes: `npx -y haltwing setup --yes`. It keeps a copy of every file it edits in `~/.haltwing/backups`.
+4. Tell the user two things are left for them: run `npx haltwing passcode` in a terminal, and restart the apps that were changed. Until there is a passcode, held calls can only be denied.
+
+For any other app, or a config that is shared through git, put this in front of the server's own command:
+
+`npx -y haltwing wrap --name <server> -- <the original command and arguments>`
+
+`setup` skips servers that have a `url`. Run those through a local address with `npx -y haltwing mcp-http --name <server> --upstream <url>` and point the app at the address it prints. It keeps running until stopped.
+
+## Audit
+
+- This computer: `npx -y haltwing scan --json`
+- A repository: `npx -y haltwing scan --repo --json --fail-on high`. Exit code 1 means findings at that level, 2 means a file couldn't be read.
+
+Report findings worst first. A `HARDCODED_SECRET` means the key has to be replaced, not only moved out of the file.
+
+## When a call is blocked
+
+The error text says why. Don't retry the same call and don't look for another way to do the same thing.
+
+| Error starts with | What to do |
+| --- | --- |
+| `HALTWING DENIED` | A rule forbids this outright. Tell the user which rule, it is named in brackets. |
+| `HALTWING AIRLOCK` | The user said no, or nobody answered in time. Tell them what you wanted to do and why. They approve at http://127.0.0.1:8788, and you may ask again once they say they are there. |
+| `HALTWING BLOCKED` or `HALTWING ANTI-RUG-PULL LOCK` | The server changed its tools. Stop using it. The user compares the change and decides whether to unpin it. |
+| `HALTWING CIRCUIT OPEN` | The kill switch, a spending cap or loop detection stopped you. Stop, and explain what you were repeating. Only the user can reset it. |
+
+To stop every agent at once, for example when something looks wrong: `npx -y haltwing kill "<reason>"`. Anyone may stop. Only the user may restart.

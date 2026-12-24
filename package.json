@@ -1,0 +1,51 @@
+{
+  "name": "haltwing",
+  "version": "0.1.0",
+  "description": "Zero-dependency local MCP & AI-agent firewall: anti-rug-pull schema pinning, hard spend/429 kill-switch, and 1-tap Slack/web approval airlock.",
+  "type": "module",
+  "bin": {
+    "haltwing": "dist/src/cli.js"
+  },
+  "exports": {
+    ".": "./dist/src/index.js"
+  },
+  "files": [
+    "dist/src",
+    "README.md",
+    "haltwing.config.example.json",
+    "LICENSE",
+    "skills"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "test": "npm run build && node --test dist/tests/*.test.js",
+    "prepublishOnly": "npm test",
+    "demo:rugpull": "npm run build && node dist/examples/demo-rug-pull.js",
+    "demo:droptable": "npm run build && node dist/examples/demo-drop-table.js",
+    "demo:429": "npm run build && node dist/examples/demo-runaway-429.js"
+  },
+  "keywords": [
+    "mcp",
+    "ai-security",
+    "agent-firewall",
+    "kill-switch",
+    "model-context-protocol",
+    "guardrails"
+  ],
+  "license": "MIT",
+  "homepage": "https://haltwing.com",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Haltwing/haltwing.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Haltwing/haltwing/issues"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2"
+  }
+}

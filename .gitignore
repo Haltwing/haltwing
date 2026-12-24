@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.haltwing/
+haltwing.lock.json
+haltwing.audit.jsonl
+HALTWING_KILLSWITCH
+HALTWING_KILLSWITCH.cleared
+.env
+.DS_Store

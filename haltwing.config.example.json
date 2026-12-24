@@ -1,0 +1,58 @@
+{
+  "workspace": "default",
+  "agentId": "prod-agent",
+  "failMode": "closed",
+  "lockfilePath": "./haltwing.lock.json",
+  "auditLogPath": "./haltwing.audit.jsonl",
+  "killSwitchFile": "./HALTWING_KILLSWITCH",
+  "airlockPort": 8788,
+  "approvalTimeoutMs": 60000,
+  "slackWebhookUrl": "",
+  "circuitBreaker": {
+    "maxSpendUsdPerHour": 10.0,
+    "maxSpendUsdPerDay": 50.0,
+    "maxIdenticalCallsInWindow": 5,
+    "maxErrorsInWindow": 6,
+    "windowMs": 60000
+  },
+  "rules": [
+    {
+      "id": "block-destructive-sql",
+      "action": "require_approval",
+      "description": "Hold destructive SQL commands (DROP, TRUNCATE, ALTER, unbounded DELETE) at the Airlock",
+      "toolPattern": ".*",
+      "argPattern": "\\b(DROP\\s+(TABLE|DATABASE|SCHEMA)|TRUNCATE\\s+TABLE|ALTER\\s+TABLE|DELETE\\s+FROM\\s+[\\w.\"`]+\\s*(;|$))",
+      "severity": "critical"
+    },
+    {
+      "id": "block-shell-wipe",
+      "action": "deny",
+      "description": "Hard-block destructive shell wipe commands",
+      "toolPattern": ".*",
+      "argPattern": "(rm\\s+-rf\\s+/|mkfs\\.|dd\\s+if=|:\\(\\)\\{\\s*:\\|:\\&\\s*\\};:)",
+      "severity": "critical"
+    },
+    {
+      "id": "block-secret-exfil",
+      "action": "deny",
+      "description": "Hard-block direct reads of private SSH keys or .env secrets",
+      "toolPattern": ".*",
+      "argPattern": "(\\.ssh/id_(rsa|ed25519)|\\.aws/credentials|\\.env(\\.local|\\.production)?\\b)",
+      "severity": "critical"
+    },
+    {
+      "id": "approve-money-movement",
+      "action": "require_approval",
+      "description": "Require human approval for Stripe refunds, payouts, transfers, or billing changes",
+      "toolPattern": "(stripe|refund|payout|transfer|charge|invoice)",
+      "severity": "high"
+    },
+    {
+      "id": "approve-bulk-outbound",
+      "action": "require_approval",
+      "description": "Require human approval before sending external emails or bulk messages",
+      "toolPattern": "(send_email|bulk_email|broadcast|send_sms)",
+      "severity": "medium"
+    }
+  ]
+}

@@ -1,0 +1,30 @@
+name: Haltwing MCP scan
+description: Fails a pull request that adds a risky MCP server config, and marks the line in the diff.
+branding:
+  icon: shield
+  color: orange
+inputs:
+  fail-on:
+    description: "Lowest severity that fails the check: low, medium, high or critical."
+    default: high
+  path:
+    description: Folder to look for MCP configs in.
+    default: "."
+runs:
+  using: composite
+  steps:
+    # Built from this action's own source, so the version you pin with @ref is the version that runs.
+    - name: Build Haltwing
+      shell: bash
+      run: |
+        cd "$GITHUB_ACTION_PATH"
+        npm ci --ignore-scripts --no-audit --no-fund
+        npm run build
+    - name: Scan MCP configs
+      shell: bash
+      env:
+        FAIL_ON: ${{ inputs.fail-on }}
+        SCAN_PATH: ${{ inputs.path }}
+      run: |
+        cd "$SCAN_PATH"
+        node "$GITHUB_ACTION_PATH/dist/src/cli.js" scan --repo --fail-on "$FAIL_ON"
