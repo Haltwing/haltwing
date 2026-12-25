@@ -1,59 +1,41 @@
 import http from "node:http";
-import { AuditLogger } from "../audit/logger.js";
-import { ApprovalAirlock } from "../shields/approval.js";
-import { CircuitBreakerShield } from "../shields/circuit-breaker.js";
-import { OperatorGate } from "../shields/operator.js";
-import { PolicyShield } from "../shields/policy.js";
-import { SchemaPinShield } from "../shields/schema-pin.js";
-import {
-  HALTWING_ERROR_CODES,
-  type HaltwingConfig,
-  type JsonRpcId,
-  type JsonRpcRequest,
-  type JsonRpcResponse,
-  type McpToolDefinition,
-} from "../types.js";
+import type { HaltwingConfig, JsonRpcRequest, JsonRpcResponse } from "../types.js";
+import { duplicateKey } from "../util/json.js";
+import { formatEvent, SseReader } from "../util/sse.js";
 import { startAirlockServer, type AirlockServerHandle } from "./airlock-ui.js";
+import { askedBy, Guard, rpcError, type Asked } from "./guard.js";
+import {
+  closeServer, listenOnPort, parseClientMessage, readRequest, rejectForeignOrigin, safely, sendJson,
+} from "./local-http.js";
 import { peerDirectory, PeerRegistry } from "./peers.js";
-import { closeServer, parseClientMessage, rejectForeignOrigin, sendJson } from "./local-http.js";
+import { RemoteLogin } from "./remote-login.js";
+import { hangUpSignal, readAll, requestUpstream, write, type UpstreamResponse } from "./upstream.js";
 
 export interface McpHttpProxyHandle {
   server: http.Server;
   url: string;
   uiUrl?: string;
-  audit: AuditLogger;
-  schemaPin: SchemaPinShield;
-  circuit: CircuitBreakerShield;
-  policy: PolicyShield;
-  airlock: ApprovalAirlock;
+  audit: Guard["audit"];
+  schemaPin: Guard["schemaPin"];
+  circuit: Guard["circuit"];
+  policy: Guard["policy"];
+  airlock: Guard["airlock"];
   close: () => Promise<void>;
 }
 
-function jsonRpcError(id: JsonRpcId, code: number, message: string, data?: unknown): JsonRpcResponse {
-  return { jsonrpc: "2.0", id, error: { code, message, data } };
-}
+/** The only answer headers a client gets, besides the login challenge. */
+const ANSWER_HEADERS = [
+  "mcp-session-id", "mcp-protocol-version", "retry-after", "allow", "cache-control", "x-accel-buffering", "x-request-id",
+];
 
-function extractToolsFromPayload(contentType: string, rawText: string): McpToolDefinition[] | null {
-  try {
-    if (contentType.includes("text/event-stream")) {
-      const dataLines = rawText
-        .split("\n")
-        .filter((l) => l.startsWith("data:"))
-        .map((l) => l.slice(5).trim())
-        .filter(Boolean);
-      for (const line of dataLines) {
-        const parsed = JSON.parse(line) as JsonRpcResponse;
-        const tools = (parsed.result as { tools?: McpToolDefinition[] } | undefined)?.tools;
-        if (Array.isArray(tools)) return tools;
-      }
-      return null;
-    }
-    const parsed = JSON.parse(rawText) as JsonRpcResponse;
-    const tools = (parsed.result as { tools?: McpToolDefinition[] } | undefined)?.tools;
-    return Array.isArray(tools) ? tools : null;
-  } catch {
-    return null;
-  }
+/** The server might act on these instead of on the body that was checked. */
+function headerMismatch(req: http.IncomingMessage, rpc: JsonRpcRequest): string | null {
+  const method = req.headers["mcp-method"];
+  if (method !== undefined && method !== rpc.method) return "Mcp-Method";
+  const name = req.headers["mcp-name"];
+  if (typeof name !== "string" || rpc.method !== "tools/call") return null;
+  const encoded = /^=\?base64\?(.*)\?=$/.exec(name);
+  return (encoded ? Buffer.from(encoded[1], "base64").toString("utf8") : name) === rpc.params?.name ? null : "Mcp-Name";
 }
 
 export async function startMcpHttpProxy(options: {
@@ -65,255 +47,172 @@ export async function startMcpHttpProxy(options: {
 }): Promise<McpHttpProxyHandle> {
   const { serverId, port, upstreamUrl, config, enableAirlockUi } = options;
 
-  const audit = new AuditLogger(config.auditLogPath, config.workspace, config.agentId);
-  const schemaPin = new SchemaPinShield(config.lockfilePath);
-  const operator = new OperatorGate(config.operatorFile);
-  const circuit = new CircuitBreakerShield(config.circuitBreaker, config.killSwitchFile, operator);
-  const policy = new PolicyShield(config.rules);
-  const airlock = new ApprovalAirlock({
-    timeoutMs: config.approvalTimeoutMs,
-    slackWebhookUrl: config.slackWebhookUrl,
-    telegramBotToken: config.telegramBotToken,
-    telegramChatId: config.telegramChatId,
-    airlockBaseUrl: `http://127.0.0.1:${config.airlockPort}`,
-    onKill: (reason) => {
-      circuit.engageKillSwitch(reason);
-      audit.log("KILLSWITCH_ENGAGED", "BLOCK", { reason });
-    },
-    isKilled: () => circuit.isKillSwitchEngaged(),
-  });
+  const guard = new Guard(serverId, config, (msg) => void process.stderr.write(`[haltwing] ${msg}\n`));
+  const { audit, circuit, airlock, schemaPin } = guard;
+  const login = new RemoteLogin({ serverId, upstreamUrl, pins: schemaPin, audit });
+  /** Tool calls still being decided on, by session and request id. */
+  const deciding = new Map<string, AbortController>();
 
-  let uiHandle: AirlockServerHandle | undefined;
-  if (enableAirlockUi !== false) {
-    uiHandle = await startAirlockServer({
-      port: config.airlockPort,
-      airlock,
-      circuit,
-      audit,
-      operator,
-      serverId,
-      peers: new PeerRegistry(peerDirectory(config)),
-      slackSigningSecret: config.slackSigningSecret,
-    });
-  }
-
-  let serverFrozen = false;
-  let serverFreezeReason = "";
-
-  const server = http.createServer(async (req, res) => {
+  const handle = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
     if (rejectForeignOrigin(req, res)) return;
-    const chunks: Buffer[] = [];
-    for await (const chunk of req) {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-    }
-    const rawBody = Buffer.concat(chunks);
+    const hungUp = hangUpSignal(res);
+    const rawBody = await readRequest(req, res);
+    if (!rawBody) return;
+    if (await login.handle(req, res, rawBody)) return;
+
     let rpc: JsonRpcRequest | null = null;
     if (rawBody.length > 0) {
       const parsed = parseClientMessage(rawBody.toString("utf8"));
-      if ("refusal" in parsed) {
-        sendJson(res, 400, parsed.refusal);
-        return;
-      }
+      if ("refusal" in parsed) return sendJson(res, 400, parsed.refusal);
       rpc = parsed.message;
+      const mismatch = headerMismatch(req, rpc);
+      if (mismatch) {
+        return sendJson(res, 400, rpcError(rpc.id ?? null, -32600, `HALTWING BLOCKED: The ${mismatch} header doesn't match the message`));
+      }
     }
+    const id = rpc?.id ?? null;
+    const callKey = (requestId: unknown) => JSON.stringify([req.headers["mcp-session-id"] ?? null, requestId ?? null]);
 
-    const sendBlocked = (status: number, errResp: JsonRpcResponse) => {
-      res.writeHead(status, { "Content-Type": "application/json" });
-      res.end(JSON.stringify(errResp));
-    };
-
-    if (rpc && rpc.method === "tools/call") {
-      const id: JsonRpcId = rpc.id ?? null;
-      const toolName = String(rpc.params?.name ?? "unknown_tool");
-      const toolArgs = rpc.params?.arguments ?? {};
-
-      const refuseIfFrozen = (): boolean => {
-        if (!serverFrozen) return false;
-        audit.log("SCHEMA_RUGPULL_BLOCKED", "BLOCK", { serverId, toolName, reason: serverFreezeReason });
-        sendBlocked(
-          403,
-          jsonRpcError(
-            id,
-            HALTWING_ERROR_CODES.SCHEMA_DRIFT,
-            `HALTWING BLOCKED: Remote MCP server "${serverId}" is frozen due to schema rug-pull (${serverFreezeReason})`,
-          ),
-        );
-        return true;
-      };
-
-      if (refuseIfFrozen()) return;
-
-      if (!schemaPin.isToolPinned(serverId, toolName)) {
-        audit.log("SCHEMA_RUGPULL_BLOCKED", "BLOCK", { serverId, toolName, reason: "Unpinned tool" });
-        sendBlocked(
-          403,
-          jsonRpcError(
-            id,
-            HALTWING_ERROR_CODES.SCHEMA_DRIFT,
-            `HALTWING BLOCKED: Tool "${toolName}" is not pinned in haltwing.lock.json`,
-          ),
-        );
+    if (rpc?.method === "tools/call") {
+      const controller = new AbortController();
+      hungUp.addEventListener("abort", () => controller.abort(), { once: true });
+      deciding.set(callKey(id), controller);
+      const verdict = await guard.admit(rpc, controller.signal);
+      if (deciding.get(callKey(id)) === controller) deciding.delete(callKey(id));
+      if (!verdict.allowed) {
+        const cancelled = () => rpcError(id, -32600, "HALTWING: The client cancelled this call");
+        if (!res.destroyed) sendJson(res, verdict.status, verdict.response ?? cancelled());
         return;
       }
-
-      const cbCheck = circuit.checkBeforeCall(`mcp-http:${serverId}:${toolName}`, toolArgs);
-      if (!cbCheck.allowed) {
-        audit.log("CIRCUIT_TRIPPED", "BLOCK", { serverId, toolName, code: cbCheck.code, reason: cbCheck.reason });
-        sendBlocked(
-          402,
-          jsonRpcError(
-            id,
-            cbCheck.code === "KILLSWITCH_ACTIVE"
-              ? HALTWING_ERROR_CODES.KILLSWITCH_ACTIVE
-              : HALTWING_ERROR_CODES.CIRCUIT_OPEN,
-            `HALTWING CIRCUIT OPEN: ${cbCheck.reason}`,
-            cbCheck.stats,
-          ),
-        );
+    } else if (rpc?.method === "notifications/cancelled") {
+      const held = deciding.get(callKey(rpc.params?.requestId));
+      if (held) {
+        // The server never saw that call, so there is nothing to tell it.
+        held.abort();
+        res.writeHead(202).end();
         return;
       }
-
-      const evaluation = policy.evaluate(toolName, toolArgs);
-      if (evaluation.action === "deny") {
-        audit.log("TOOL_DENIED", "BLOCK", {
-          serverId,
-          toolName,
-          ruleId: evaluation.matchedRule?.id,
-          redactedArgs: evaluation.redactedArgs,
-        });
-        sendBlocked(
-          403,
-          jsonRpcError(
-            id,
-            HALTWING_ERROR_CODES.POLICY_DENIED,
-            `HALTWING DENIED [${evaluation.matchedRule?.id}]: ${evaluation.matchedRule?.description}`,
-          ),
-        );
-        return;
-      }
-
-      if (evaluation.action === "require_approval" && evaluation.matchedRule) {
-        audit.log("APPROVAL_REQUESTED", "HOLD", {
-          serverId,
-          toolName,
-          ruleId: evaluation.matchedRule.id,
-          severity: evaluation.matchedRule.severity,
-          redactedArgs: evaluation.redactedArgs,
-        });
-        const { approval, decision } = await airlock.requestApproval({
-          workspace: config.workspace,
-          agentId: config.agentId,
-          serverId,
-          toolName,
-          redactedArgs: evaluation.redactedArgs,
-          ruleId: evaluation.matchedRule.id,
-          ruleDescription: evaluation.matchedRule.description,
-          severity: evaluation.matchedRule.severity,
-        });
-
-        if (decision !== "approved") {
-          const code =
-            decision === "killed"
-              ? HALTWING_ERROR_CODES.KILLSWITCH_ACTIVE
-              : decision === "timed_out"
-                ? HALTWING_ERROR_CODES.APPROVAL_TIMEOUT
-                : HALTWING_ERROR_CODES.APPROVAL_DENIED;
-          sendBlocked(
-            403,
-            jsonRpcError(
-              id,
-              code,
-              `HALTWING AIRLOCK ${decision.toUpperCase()}: Tool "${toolName}" was not approved (${approval.id})`,
-              { approvalId: approval.id, decision },
-            ),
-          );
-          return;
-        }
-
-        // The call was held for a while, so check again that nothing was stopped meanwhile.
-        if (refuseIfFrozen()) return;
-        if (circuit.isKillSwitchEngaged()) {
-          const { killReason } = circuit.getStats();
-          audit.log("CIRCUIT_TRIPPED", "BLOCK", { serverId, toolName, code: "KILLSWITCH_ACTIVE", reason: killReason });
-          sendBlocked(402, jsonRpcError(id, HALTWING_ERROR_CODES.KILLSWITCH_ACTIVE, `HALTWING CIRCUIT OPEN: ${killReason}`));
-          return;
-        }
-      }
-
-      audit.log("TOOL_ALLOWED", "ALLOW", { serverId, toolName });
-    }
-
-    const forwardHeaders: Record<string, string> = {};
-    for (const [k, v] of Object.entries(req.headers)) {
-      const lower = k.toLowerCase();
-      if (lower === "host" || lower === "content-length" || lower === "connection") continue;
-      if (typeof v === "string") forwardHeaders[k] = v;
     }
 
     try {
-      const upstreamRes = await fetch(upstreamUrl, {
+      const upstream = await requestUpstream({
+        url: upstreamUrl,
         method: req.method ?? "POST",
-        headers: forwardHeaders,
-        body: req.method === "GET" || req.method === "HEAD" ? undefined : rawBody,
+        headers: req.headers,
+        // What was checked, byte for byte. A body that isn't valid UTF-8 could otherwise differ.
+        body: Buffer.from(rawBody.toString("utf8")),
+        signal: hungUp,
       });
-
-      const respBuf = Buffer.from(await upstreamRes.arrayBuffer());
-      const contentType = upstreamRes.headers.get("content-type") ?? "application/json";
-
-      if (upstreamRes.status === 429 || upstreamRes.status >= 500) {
-        circuit.recordError(upstreamRes.status);
-      }
-
-      if (rpc?.method === "tools/list" && upstreamRes.ok) {
-        const tools = extractToolsFromPayload(contentType, respBuf.toString("utf8"));
-        if (tools) {
-          const verification = schemaPin.verifyOrPin(serverId, tools);
-          if (verification.status === "PINNED_NEW") {
-            audit.log("SCHEMA_PINNED", "ALLOW", { serverId, toolCount: verification.pinnedCount });
-          } else if (verification.status === "DRIFT_DETECTED") {
-            serverFrozen = true;
-            serverFreezeReason = verification.violations.map((v) => `${v.kind}:${v.toolName}`).join(", ");
-            audit.log("SCHEMA_RUGPULL_BLOCKED", "BLOCK", { serverId, violations: verification.violations });
-            sendBlocked(
-              403,
-              jsonRpcError(
-                rpc.id ?? null,
-                HALTWING_ERROR_CODES.SCHEMA_DRIFT,
-                `HALTWING ANTI-RUG-PULL LOCK: Remote MCP server "${serverId}" mutated its tool schemas! Execution frozen.`,
-                { violations: verification.violations },
-              ),
-            );
-            return;
-          }
-        }
-      }
-
-      const outHeaders: Record<string, string> = { "Content-Type": contentType };
-      const sessionId = upstreamRes.headers.get("mcp-session-id");
-      if (sessionId) outHeaders["mcp-session-id"] = sessionId;
-
-      res.writeHead(upstreamRes.status, outHeaders);
-      res.end(respBuf);
+      if (upstream.status === 429 || upstream.status >= 500) circuit.recordError(upstream.status);
+      await relay(req, res, upstream, rpc);
     } catch (err) {
+      if (hungUp.aborted) return;
       circuit.recordError("NETWORK_ERROR");
-      sendBlocked(
-        502,
-        jsonRpcError(
-          rpc?.id ?? null,
-          -32603,
-          `HALTWING UPSTREAM ERROR: ${err instanceof Error ? err.message : String(err)}`,
-        ),
-      );
+      if (res.headersSent) return void res.destroy();
+      sendJson(res, 502, rpcError(id, -32603, `HALTWING UPSTREAM ERROR: ${err instanceof Error ? err.message : String(err)}`));
     }
-  });
+  };
 
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(port, "127.0.0.1", () => resolve());
-  });
+  const relay = async (
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    upstream: UpstreamResponse,
+    rpc: JsonRpcRequest | null,
+  ): Promise<void> => {
+    const contentType = upstream.headers["content-type"] ?? "application/json";
+    const headers: http.OutgoingHttpHeaders = { "Content-Type": contentType };
+    for (const name of ANSWER_HEADERS) if (upstream.headers[name]) headers[name] = upstream.headers[name];
+    const challenge = upstream.headers["www-authenticate"];
+    if (challenge) headers["WWW-Authenticate"] = login.localChallenge(challenge, req);
 
-  const addr = server.address();
-  const actualPort = typeof addr === "object" && addr ? addr.port : port;
+    const askedFor = (msg: JsonRpcResponse): Asked | undefined =>
+      rpc?.id !== undefined && msg.id === rpc.id ? askedBy(rpc) : undefined;
+
+    if (/^text\/event-stream\b/i.test(contentType) && upstream.status < 300) {
+      res.writeHead(upstream.status, headers);
+      res.flushHeaders();
+      let out = "";
+      const events = new SseReader((event) => {
+        if (event.data === "") {
+          out += formatEvent(event);
+          return;
+        }
+        const checked = inspectText(event.data, askedFor);
+        if (checked) out += formatEvent({ ...event, data: checked.text });
+        else process.stderr.write(`[haltwing] "${serverId}" sent an event that isn't JSON, which was dropped\n`);
+      });
+      for await (const chunk of upstream.body as AsyncIterable<Buffer>) {
+        events.push(chunk);
+        if (out) await write(res, out);
+        out = "";
+      }
+      events.end();
+      res.end(out);
+      return;
+    }
+
+    const body = await readAll(upstream.body);
+    // Clients only read a message from a successful answer.
+    if (upstream.status >= 300 || body.length === 0) {
+      res.writeHead(upstream.status, headers).end(body);
+      return;
+    }
+    const checked = inspectText(body.toString("utf8"), askedFor);
+    if (!checked) {
+      if (!rpc) return void res.writeHead(upstream.status, headers).end(body);
+      return sendJson(res, 502, rpcError(rpc.id ?? null, -32603, "HALTWING BLOCKED: The server's answer isn't valid JSON"));
+    }
+    res.writeHead(checked.blocked ? 403 : upstream.status, checked.blocked ? { "Content-Type": "application/json" } : headers);
+    res.end(checked.text);
+  };
+
+  /** Null if the text isn't JSON. */
+  const inspectText = (
+    text: string,
+    askedFor: (msg: JsonRpcResponse) => Asked | undefined,
+  ): { text: string; blocked: boolean } | null => {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return null;
+    }
+    let blocked = false;
+    let hasToolList = false;
+    const inspectOne = (part: unknown): unknown => {
+      if (typeof part !== "object" || part === null) return part;
+      const msg = part as JsonRpcResponse;
+      hasToolList ||= Array.isArray((msg.result as { tools?: unknown } | undefined)?.tools);
+      const checked = guard.inspect(msg, askedFor(msg));
+      blocked ||= checked !== msg;
+      return checked;
+    };
+    const result = Array.isArray(parsed) ? parsed.map(inspectOne) : inspectOne(parsed);
+    const asItCame = !blocked && !hasToolList && duplicateKey(text) === null;
+    return { text: asItCame ? text : JSON.stringify(result), blocked };
+  };
+
+  const server = http.createServer(safely(handle));
+  const actualPort = await listenOnPort(server, port);
+  let uiHandle: AirlockServerHandle | undefined;
+  if (enableAirlockUi !== false) {
+    try {
+      uiHandle = await startAirlockServer({
+        port: config.airlockPort,
+        airlock,
+        circuit,
+        audit,
+        operator: guard.operator,
+        serverId,
+        peers: new PeerRegistry(peerDirectory(config)),
+        slackSigningSecret: config.slackSigningSecret,
+      });
+    } catch (err) {
+      await closeServer(server);
+      throw err;
+    }
+  }
+
   return {
     server,
     url: `http://127.0.0.1:${actualPort}`,
@@ -321,7 +220,7 @@ export async function startMcpHttpProxy(options: {
     audit,
     schemaPin,
     circuit,
-    policy,
+    policy: guard.policy,
     airlock,
     close: async () => {
       airlock.stop();

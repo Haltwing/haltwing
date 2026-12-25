@@ -13,6 +13,7 @@ import { discoverLocalMcpConfigs, discoverRepoMcpConfigs, scanMcpConfigFile, typ
 import { SchemaPinShield } from "./shields/schema-pin.js";
 import { applyPlan, install, installedAt, planSetup, setupTargets, type FilePlan } from "./setup.js";
 import { ask, isInteractive } from "./util/prompt.js";
+import type { HaltwingConfig } from "./types.js";
 
 function printHelp(): void {
   console.log(`
@@ -24,6 +25,7 @@ Usage:
 
   haltwing setup [--dry-run] [--yes] [--undo]
       Protect every local MCP server in Claude Desktop, Claude Code and Cursor.
+      After an upgrade, run it again to move them to the new version.
       Shows the changes and asks first, and keeps a copy of each file it edits.
 
   haltwing passcode
@@ -62,7 +64,8 @@ Usage:
 
 function getFlag(args: string[], flag: string): string | undefined {
   const idx = args.indexOf(flag);
-  if (idx === -1 || idx + 1 >= args.length) return undefined;
+  if (idx === -1) return undefined;
+  if (idx + 1 >= args.length) throw new Error(`${flag} needs a value`);
   return args[idx + 1];
 }
 
@@ -96,6 +99,7 @@ function describePlan(plan: FilePlan): void {
   else if (plan.servers.length === 0) console.log("  nothing to change");
   const label = {
     protect: "protect      ",
+    update: "update       ",
     unprotect: "restore      ",
     already: "protected    ",
     remote: "not covered  ",
@@ -118,7 +122,10 @@ async function runSetup(args: string[]): Promise<void> {
   const plans = planSetup(targets, installedAt(), undo);
   plans.forEach(describePlan);
   const changes = plans.filter((p) => p.after !== p.before);
-  const count = changes.reduce((n, p) => n + p.servers.filter((s) => s.state === "protect" || s.state === "unprotect").length, 0);
+  const changing = changes.flatMap((p) => p.servers).filter((s) => ["protect", "update", "unprotect"].includes(s.state));
+  const count = changing.length;
+  // The servers would refuse to start with a mistake in here, so say it while nothing has changed yet.
+  if (!undo && fs.existsSync(installedAt().config)) loadConfig(installedAt().config);
   if (args.includes("--dry-run")) {
     console.log(`\nDry run: nothing was changed. ${count} ${count === 1 ? "server" : "servers"} would be.`);
     return;
@@ -126,7 +133,7 @@ async function runSetup(args: string[]): Promise<void> {
 
   if (count > 0 && !args.includes("--yes")) {
     if (!isInteractive()) throw new Error("Nothing was changed. Add --yes to go ahead without being asked.");
-    const question = `\n${undo ? "Restore" : "Protect"} ${count} ${count === 1 ? "server" : "servers"}? [Y/n] `;
+    const question = `\n${undo ? "Restore" : changing.every((s) => s.state === "update") ? "Update" : "Protect"} ${count} ${count === 1 ? "server" : "servers"}? [Y/n] `;
     if (!/^(y|yes)?$/i.test((await ask(question)).trim())) {
       console.log("Nothing was changed.");
       return;
@@ -219,6 +226,10 @@ function printReport(r: ScanReport): void {
 // In CI, a line that starts with "::" is a command to the runner, and this text comes from the config.
 const oneLine = (s: string) => s.replace(/[\r\n]+/g, " ");
 
+function checkPort(port: string | undefined): void {
+  if (port !== undefined && !(/^\d+$/.test(port) && Number(port) < 65536)) throw new Error(`--port takes a port number, not "${port}"`);
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const cmd = args[0];
@@ -247,7 +258,17 @@ async function main(): Promise<void> {
 
   // Only Haltwing's own flags count, not the wrapped server's.
   const own = args.includes("--") ? args.slice(0, args.indexOf("--")) : args;
-  const config = loadConfig(getFlag(own, "--config") ?? sharedConfig(cmd));
+  let config: HaltwingConfig;
+  try {
+    // An emergency stop only needs to know where the kill switch is, so other mistakes don't matter.
+    config = loadConfig(getFlag(own, "--config") ?? sharedConfig(cmd), { validate: cmd !== "kill" });
+  } catch (err) {
+    if (cmd !== "kill") throw err;
+    throw new Error(
+      `NOT stopped: ${err instanceof Error ? err.message : String(err)}\n` +
+        "Running proxies still know their kill switch file. Create it yourself, for example: touch HALTWING_KILLSWITCH, in the folder of that config.",
+    );
+  }
   config.agentId = getFlag(own, "--agent") ?? config.agentId;
 
   if (cmd === "passcode") return setPasscode(config.operatorFile);
@@ -298,6 +319,8 @@ async function main(): Promise<void> {
     }
     return;
   }
+
+  if (cmd === "mcp-http" || cmd === "llm-proxy") checkPort(getFlag(args, "--port"));
 
   if (cmd === "mcp-http") {
     const upstream = getFlag(args, "--upstream");

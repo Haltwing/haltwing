@@ -49,7 +49,10 @@ export function estimateLlmCostUsd(
   outputTokens: number,
 ): number {
   const normalized = model.toLowerCase();
-  const match = Object.entries(MODEL_PRICING_PER_M).find(([key]) => normalized.includes(key));
+  // The longest name wins, so that "gpt-4o-mini" isn't priced as "gpt-4o".
+  const match = Object.entries(MODEL_PRICING_PER_M)
+    .filter(([key]) => normalized.includes(key))
+    .sort(([a], [b]) => b.length - a.length)[0];
   const pricing = match ? match[1] : { input: 3.0, output: 15.0 };
   return (inputTokens / 1_000_000) * pricing.input + (outputTokens / 1_000_000) * pricing.output;
 }
@@ -58,26 +61,49 @@ export class CircuitBreakerShield {
   private readonly config: CircuitBreakerConfig;
   private readonly killSwitchFile: string;
   private readonly gate?: OperatorGate;
+  private readonly sharedSpend?: (sinceMs: number) => number;
   private killed = false;
   private killReason?: string;
   /** Whether this kill is backed by the file, so that removing the file lifts it. */
   private killOnDisk = false;
   private killedAt = 0;
   private readonly spendLog: TimestampedCost[] = [];
+  /** Estimated cost of requests that were let through but haven't been answered yet. */
+  private inFlightUsd = 0;
   private readonly callFingerprints: Map<string, number[]> = new Map();
   private readonly errorTimestamps: number[] = [];
   private totalBlocked = 0;
   private totalAllowed = 0;
 
-  /** With a gate, a kill is only lifted by a clearance the operator signed. */
-  constructor(config: CircuitBreakerConfig, killSwitchFile: string, gate?: OperatorGate) {
+  /**
+   * With a gate, a kill is only lifted by a clearance the operator signed. `sharedSpend` returns
+   * what every proxy on this config spent, so that the caps cover all of them and survive a restart.
+   */
+  constructor(
+    config: CircuitBreakerConfig,
+    killSwitchFile: string,
+    gate?: OperatorGate,
+    sharedSpend?: (sinceMs: number) => number,
+  ) {
     this.config = config;
     this.killSwitchFile = killSwitchFile;
     this.gate = gate;
+    this.sharedSpend = sharedSpend;
+  }
+
+  /** Only a missing file means "not killed". One that can't be checked, for any other reason, stops everything. */
+  private killFileExists(): boolean {
+    if (!this.killSwitchFile) return false;
+    try {
+      fs.statSync(this.killSwitchFile);
+      return true;
+    } catch (err) {
+      return !["ENOENT", "ENOTDIR"].includes((err as NodeJS.ErrnoException).code ?? "");
+    }
   }
 
   public isKillSwitchEngaged(): boolean {
-    if (this.killSwitchFile && fs.existsSync(this.killSwitchFile)) {
+    if (this.killFileExists()) {
       if (!this.killed) {
         this.killed = true;
         this.killedAt = Date.now();
@@ -153,9 +179,7 @@ export class CircuitBreakerShield {
       if (this.killSwitchFile) fs.writeFileSync(this.clearanceFile, JSON.stringify(clearance) + "\n", "utf8");
     }
     this.clearTrip();
-    if (this.killSwitchFile && fs.existsSync(this.killSwitchFile)) {
-      fs.unlinkSync(this.killSwitchFile);
-    }
+    if (this.killSwitchFile) fs.rmSync(this.killSwitchFile, { force: true });
     return true;
   }
 
@@ -168,11 +192,25 @@ export class CircuitBreakerShield {
     while (this.errorTimestamps.length > 0 && this.errorTimestamps[0] < winStart) {
       this.errorTimestamps.shift();
     }
+    // Dates in the future were taken before the clock was set back. They would never expire.
+    while (this.errorTimestamps.length > 0 && this.errorTimestamps[this.errorTimestamps.length - 1] > now) {
+      this.errorTimestamps.pop();
+    }
     for (const [fp, timestamps] of this.callFingerprints.entries()) {
-      const kept = timestamps.filter((t) => t >= winStart);
+      const kept = timestamps.filter((t) => t >= winStart && t <= now);
       if (kept.length === 0) this.callFingerprints.delete(fp);
       else this.callFingerprints.set(fp, kept);
     }
+  }
+
+  /** Counts a request against the caps until its real cost is known. Returns how to stop counting it. */
+  public reserve(usd: number): () => void {
+    this.inFlightUsd += usd;
+    let held = true;
+    return () => {
+      if (held) this.inFlightUsd -= usd;
+      held = false;
+    };
   }
 
   public getStats(now = Date.now()): CircuitStats {
@@ -197,7 +235,11 @@ export class CircuitBreakerShield {
     };
   }
 
-  public checkBeforeCall(actionKey: string, payload: unknown, projectedCostUsd = 0): CircuitCheckResult {
+  /**
+   * Throws if the shared spend can't be read. The call must then not go ahead. Without
+   * `watchForLoops`, asking for the same thing over and over is fine.
+   */
+  public checkBeforeCall(actionKey: string, payload: unknown, costUsd = 0, watchForLoops = true): CircuitCheckResult {
     const now = Date.now();
     this.pruneWindows(now);
 
@@ -211,7 +253,12 @@ export class CircuitBreakerShield {
       };
     }
 
+    const projectedCostUsd = costUsd + this.inFlightUsd;
     const stats = this.getStats(now);
+    if (this.sharedSpend) {
+      stats.spendHourUsd = Math.max(stats.spendHourUsd, this.sharedSpend(now - 60 * 60 * 1000));
+      stats.spendDayUsd = Math.max(stats.spendDayUsd, this.sharedSpend(now - 24 * 60 * 60 * 1000));
+    }
     if (stats.spendHourUsd + projectedCostUsd > this.config.maxSpendUsdPerHour) {
       this.totalBlocked++;
       this.engageKillSwitch(
@@ -251,6 +298,10 @@ export class CircuitBreakerShield {
       };
     }
 
+    if (!watchForLoops) {
+      this.totalAllowed++;
+      return { allowed: true, stats: this.getStats(now) };
+    }
     const fp = crypto
       .createHash("sha256")
       .update(`${actionKey}:${JSON.stringify(payload ?? {})}`)

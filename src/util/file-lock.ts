@@ -11,25 +11,49 @@ const sleeper = new Int32Array(new SharedArrayBuffer(4));
  */
 export function withFileLock<T>(target: string, fn: () => T): T {
   const lock = `${target}.lock`;
-  const started = Date.now();
+  const started = performance.now();
+  let mine: number;
   for (;;) {
     try {
-      fs.closeSync(fs.openSync(lock, "wx"));
+      const fd = fs.openSync(lock, "wx");
+      mine = fs.fstatSync(fd).ino;
+      fs.closeSync(fd);
       break;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
     }
-    const heldSince = fs.statSync(lock, { throwIfNoEntry: false })?.mtimeMs;
-    if (heldSince !== undefined && Date.now() - heldSince > STALE_MS) {
-      fs.rmSync(lock, { force: true });
+    const held = fs.statSync(lock, { throwIfNoEntry: false });
+    // A date in the future means the clock was set back since, so that lock is old too.
+    if (held && Math.abs(Date.now() - held.mtimeMs) > STALE_MS) {
+      takeOver(lock, held.ino);
       continue;
     }
-    if (Date.now() - started > GIVE_UP_MS) throw new Error(`Could not lock ${target}`);
+    if (performance.now() - started > GIVE_UP_MS) throw new Error(`Could not lock ${target}`);
     Atomics.wait(sleeper, 0, 0, 2);
   }
   try {
     return fn();
   } finally {
-    fs.rmSync(lock, { force: true });
+    // After a long pause, such as sleep, the lock may belong to someone else by now.
+    if (fs.statSync(lock, { throwIfNoEntry: false })?.ino === mine) fs.rmSync(lock, { force: true });
   }
+}
+
+/** Removes a dead owner's lock. If another process got there first, its fresh lock is put back. */
+function takeOver(lock: string, staleIno: number): void {
+  const aside = `${lock}.${process.pid}`;
+  try {
+    fs.renameSync(lock, aside);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw err;
+  }
+  if (fs.statSync(aside).ino !== staleIno) {
+    try {
+      fs.linkSync(aside, lock);
+    } catch {
+      // Someone has locked it in the meantime.
+    }
+  }
+  fs.rmSync(aside, { force: true });
 }

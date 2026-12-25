@@ -345,6 +345,19 @@ const KILLED_MESSAGE = "The kill switch is on. Reset it before approving this ca
 const NO_PASSCODE = "Set an operator passcode first. Run: haltwing passcode";
 const BAD_SIGNATURE = "This needs the operator's signature. Unlock the console with your passcode.";
 
+/** The console has to stay up when the log can't be read, because that is when someone needs it. */
+function orElse<T>(fallback: T, read: () => T): T {
+  try {
+    return read();
+  } catch {
+    return fallback;
+  }
+}
+
+/** Another proxy may run another version, and its entry in the shared folder may be anything. */
+const areApprovals = (list: unknown): list is PendingApproval[] =>
+  Array.isArray(list) && list.every((a: PendingApproval | null) => typeof a?.id === "string" && typeof a.createdAt === "string");
+
 interface PeerState {
   stats: { totalAllowed: number; totalBlocked: number; recentErrorCount: number };
   pending: PendingApproval[];
@@ -397,8 +410,8 @@ export async function startAirlockServer(options: {
     return {
       ...stats,
       killReason: stats.killReason ?? null,
-      spendHourUsd: Math.max(stats.spendHourUsd, audit.spendSince(now - 60 * 60 * 1000)),
-      spendDayUsd: Math.max(stats.spendDayUsd, audit.spendSince(now - 24 * 60 * 60 * 1000)),
+      spendHourUsd: Math.max(stats.spendHourUsd, orElse(0, () => audit.spendSince(now - 60 * 60 * 1000))),
+      spendDayUsd: Math.max(stats.spendDayUsd, orElse(0, () => audit.spendSince(now - 24 * 60 * 60 * 1000))),
     };
   };
 
@@ -435,8 +448,8 @@ export async function startAirlockServer(options: {
       let history = airlock.listHistory(20);
       if (!fromPeer && peers) {
         for (const { status, body } of await peers.ask("/api/state")) {
-          const peer = body as PeerState;
-          if (status !== 200 || !Array.isArray(peer.pending) || !Array.isArray(peer.history)) continue;
+          const peer = body as PeerState | null;
+          if (status !== 200 || !areApprovals(peer?.pending) || !areApprovals(peer.history)) continue;
           pending = pending.concat(peer.pending);
           history = history.concat(peer.history);
           stats.totalAllowed += Number(peer.stats?.totalAllowed) || 0;
@@ -446,7 +459,7 @@ export async function startAirlockServer(options: {
         pending.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
         history = history.sort((a, b) => (b.decidedAt ?? "").localeCompare(a.decidedAt ?? "")).slice(0, 20);
       }
-      const recent: AuditEntry[] = audit.getRecent(40);
+      const recent: AuditEntry[] = orElse([], () => audit.getRecent(40));
       sendJson(res, 200, { stats, pending, history, audit: recent, operator: operator.record() });
       return;
     }
@@ -481,11 +494,6 @@ export async function startAirlockServer(options: {
         res.end(JSON.stringify({ error: "Approval not found or already resolved" }));
         return;
       }
-      audit.log(
-        "APPROVAL_DECIDED",
-        decision === "approved" ? "ALLOW" : "BLOCK",
-        { approvalId: id, toolName: updated.toolName, decision, decidedBy },
-      );
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(updated));
       return;
@@ -495,7 +503,7 @@ export async function startAirlockServer(options: {
       const body = await readJsonBody(req);
       const reason = typeof body.reason === "string" ? body.reason : "Engaged via API";
       circuit.engageKillSwitch(reason);
-      audit.log("KILLSWITCH_ENGAGED", "BLOCK", { reason });
+      audit.tryLog("KILLSWITCH_ENGAGED", "BLOCK", { reason });
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: true, stats: currentStats() }));
       return;
@@ -506,7 +514,7 @@ export async function startAirlockServer(options: {
       // Dated ahead, it would also clear kills that haven't happened yet.
       const dated = typeof clearedAt === "string" && Date.parse(clearedAt) < Date.now() + 5000;
       requireOperator(() => dated && circuit.resetKillSwitch({ clearedAt, signature }));
-      audit.log("KILLSWITCH_RESET", "ALLOW", { clearedAt });
+      audit.tryLog("KILLSWITCH_RESET", "ALLOW", { clearedAt });
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: true, stats: currentStats() }));
       return;
@@ -542,16 +550,20 @@ export async function startAirlockServer(options: {
           (action === "approved" || action === "denied" || action === "killed")
         ) {
           const actor = `slack:@${payload.user?.username ?? payload.user?.name ?? "operator"}`;
-          const updated = airlock.decide(approvalId, action, actor);
-          if (updated) {
-            audit.log("APPROVAL_DECIDED", action === "approved" ? "ALLOW" : "BLOCK", {
-              approvalId,
-              toolName: updated.toolName,
-              decision: action,
-              decidedBy: actor,
-            });
+          // The one that holds the call may be another proxy. It checks the signature for itself.
+          if (!airlock.knows(approvalId)) {
+            if (fromPeer) throw new HttpError(404, "Approval not found or already resolved");
+            const headers = Object.fromEntries(
+              ["content-type", "x-slack-request-timestamp", "x-slack-signature"].map((h) => [h, String(req.headers[h] ?? "")]),
+            );
+            const replies = (await peers?.ask(url.pathname, { method: "POST", body: rawBody, headers })) ?? [];
+            const owner = replies.find((r) => r.status === 200);
+            if (owner) {
+              sendJson(res, 200, owner.body);
+              return;
+            }
           }
-          if (updated) {
+          if (airlock.decideFromChat(approvalId, action, actor) === "applied") {
             sendJson(res, 200, {
               replace_original: true,
               text: `HALTWING AIRLOCK: *${action.toUpperCase()}* by ${actor} (\`${approvalId}\`)`,
@@ -566,7 +578,8 @@ export async function startAirlockServer(options: {
           }
           return;
         }
-      } catch {
+      } catch (err) {
+        if (err instanceof HttpError) throw err;
         // Fall through to 400
       }
       res.writeHead(400, { "Content-Type": "application/json" });

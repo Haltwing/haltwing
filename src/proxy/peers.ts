@@ -67,7 +67,7 @@ export class PeerRegistry {
         try {
           const res = await fetch(peer.url + pathname, {
             ...init,
-            headers: { "Content-Type": "application/json", [PEER_HEADER]: "1" },
+            headers: { "content-type": "application/json", ...(init.headers as Record<string, string>), [PEER_HEADER]: "1" },
             signal: AbortSignal.timeout(1000),
           });
           return { peer, status: res.status, body: (await res.json()) as unknown };

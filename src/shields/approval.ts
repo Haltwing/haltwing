@@ -6,7 +6,10 @@ interface Waiter {
   approval: PendingApproval;
   resolve: (status: ApprovalStatus) => void;
   timer: NodeJS.Timeout;
+  expiresAtMs: number;
 }
+
+const warn = (msg: string) => void process.stderr.write(`[haltwing] ${msg}\n`);
 
 export class ApprovalAirlock {
   private readonly waiters = new Map<string, Waiter>();
@@ -16,6 +19,7 @@ export class ApprovalAirlock {
   private airlockBaseUrl: string;
   private readonly onKill: (reason: string) => void;
   private readonly isKilled: () => boolean;
+  private readonly onSettled: (approval: PendingApproval) => void;
   private readonly telegram?: TelegramApprovalBridge;
 
   constructor(options: {
@@ -27,17 +31,20 @@ export class ApprovalAirlock {
     onKill: (reason: string) => void;
     /** While this returns true, nothing can be approved through any channel. */
     isKilled?: () => boolean;
+    /** Called once for every held call, however it ended. */
+    onSettled?: (approval: PendingApproval) => void;
   }) {
     this.timeoutMs = options.timeoutMs;
     this.slackWebhookUrl = options.slackWebhookUrl;
     this.airlockBaseUrl = options.airlockBaseUrl;
     this.onKill = options.onKill;
     this.isKilled = options.isKilled ?? (() => false);
+    this.onSettled = options.onSettled ?? (() => {});
     if (options.telegramBotToken && options.telegramChatId) {
       this.telegram = new TelegramApprovalBridge({
         botToken: options.telegramBotToken,
         chatId: options.telegramChatId,
-        onDecision: (id, decision, decidedBy) => this.decide(id, decision, decidedBy) !== null,
+        onDecision: (id, decision, decidedBy) => this.decideFromChat(id, decision, decidedBy),
       });
     }
   }
@@ -47,8 +54,32 @@ export class ApprovalAirlock {
     this.airlockBaseUrl = url;
   }
 
+  public get baseUrl(): string {
+    return this.airlockBaseUrl;
+  }
+
+  /** Whatever is still held is refused, so nothing waits on a proxy that is going away. */
   public stop(): void {
     this.telegram?.stop();
+    for (const id of [...this.waiters.keys()]) this.settle(id, "denied", "system:proxy-stopped");
+  }
+
+  /** Whether this proxy holds, or recently held, the call. If not, another proxy may. */
+  public knows(id: string): boolean {
+    return this.waiters.has(id) || this.history.some((a) => a.id === id);
+  }
+
+  /**
+   * A decision from a chat, whose sender was already checked. A kill always counts, even for a
+   * call that is over or held by another proxy: whoever pressed it wants everything to stop.
+   */
+  public decideFromChat(id: string, decision: "approved" | "denied" | "killed", decidedBy: string): "applied" | "refused" | "unknown" {
+    if (this.decide(id, decision, decidedBy)) return "applied";
+    if (decision === "killed") {
+      if (!this.isKilled()) this.kill(`Killed by ${decidedBy}`);
+      return "applied";
+    }
+    return this.knows(id) ? "refused" : "unknown";
   }
 
   public async requestApproval(params: {
@@ -60,30 +91,27 @@ export class ApprovalAirlock {
     ruleId: string;
     ruleDescription: string;
     severity: RuleSeverity;
+    /** Aborted when whoever made the call stops waiting for it. */
+    signal?: AbortSignal;
   }): Promise<{ approval: PendingApproval; decision: ApprovalStatus }> {
+    const { signal, ...call } = params;
     const id = `apr_${crypto.randomBytes(6).toString("hex")}`;
     const now = Date.now();
     const approval: PendingApproval = {
       id,
       createdAt: new Date(now).toISOString(),
       expiresAt: new Date(now + this.timeoutMs).toISOString(),
-      ...params,
+      ...call,
       status: "pending",
     };
 
     const decisionPromise = new Promise<ApprovalStatus>((resolve) => {
-      const timer = setTimeout(() => {
-        if (!this.waiters.has(id)) return;
-        this.waiters.delete(id);
-        approval.status = "timed_out";
-        approval.decidedAt = new Date().toISOString();
-        approval.decidedBy = "system:fail-closed-timeout";
-        this.recordHistory(approval);
-        resolve("timed_out");
-      }, this.timeoutMs);
-
-      this.waiters.set(id, { approval, resolve, timer });
+      const timer = setTimeout(() => this.expire(id), this.timeoutMs);
+      this.waiters.set(id, { approval, resolve, timer, expiresAtMs: now + this.timeoutMs });
     });
+    const onAbort = () => void this.settle(id, "denied", "system:client-gone");
+    if (signal?.aborted) onAbort();
+    else signal?.addEventListener("abort", onAbort, { once: true });
 
     if (this.slackWebhookUrl) {
       void this.notifySlack(approval);
@@ -93,39 +121,68 @@ export class ApprovalAirlock {
     }
 
     const decision = await decisionPromise;
+    signal?.removeEventListener("abort", onAbort);
     return { approval, decision };
   }
 
   /**
    * Resolves a held call. Returns null, leaving any held call as it was, if the id is
-   * unknown or already resolved, or if it is an approval while the kill switch is on.
+   * unknown, resolved or expired, or if it is an approval while the kill switch is on.
    */
   public decide(
     id: string,
     decision: "approved" | "denied" | "killed",
     decidedBy = "operator",
   ): PendingApproval | null {
+    this.expireOverdue();
+    if (!this.waiters.has(id)) return null;
+    if (decision === "approved" && this.isKilled()) return null;
+    return this.settle(id, decision, decidedBy);
+  }
+
+  /** Every held call ends here, exactly once. */
+  private settle(id: string, status: Exclude<ApprovalStatus, "pending">, decidedBy: string): PendingApproval | null {
     const waiter = this.waiters.get(id);
     if (!waiter) return null;
-    if (decision === "approved" && this.isKilled()) return null;
-
     clearTimeout(waiter.timer);
     this.waiters.delete(id);
-
-    waiter.approval.status = decision;
-    waiter.approval.decidedAt = new Date().toISOString();
-    waiter.approval.decidedBy = decidedBy;
-    this.recordHistory(waiter.approval);
-
-    if (decision === "killed") {
-      this.onKill(`Operator killed agent via Airlock approval ${id} (${waiter.approval.toolName})`);
+    const { approval } = waiter;
+    approval.status = status;
+    approval.decidedAt = new Date().toISOString();
+    approval.decidedBy = decidedBy;
+    this.recordHistory(approval);
+    if (status === "killed") this.kill(`Operator killed agent via Airlock approval ${id} (${approval.toolName})`);
+    try {
+      this.onSettled(approval);
+    } catch (err) {
+      warn(`Could not record the decision on ${id}: ${String(err)}`);
     }
+    waiter.resolve(status);
+    return approval;
+  }
 
-    waiter.resolve(decision);
-    return waiter.approval;
+  /** Whoever waits for the decision must get it, even if part of the stop fails. */
+  private kill(reason: string): void {
+    try {
+      this.onKill(reason);
+    } catch (err) {
+      warn(`Kill switch: ${String(err)}`);
+    }
+  }
+
+  private expire(id: string): void {
+    this.settle(id, "timed_out", "system:fail-closed-timeout");
+  }
+
+  /** Timers stand still while the computer sleeps, so check the clock too. */
+  private expireOverdue(): void {
+    for (const [id, { expiresAtMs }] of [...this.waiters]) {
+      if (Date.now() >= expiresAtMs) this.expire(id);
+    }
   }
 
   public listPending(): PendingApproval[] {
+    this.expireOverdue();
     return Array.from(this.waiters.values()).map((w) => w.approval);
   }
 
@@ -141,8 +198,9 @@ export class ApprovalAirlock {
   private async notifySlack(approval: PendingApproval): Promise<void> {
     if (!this.slackWebhookUrl) return;
     try {
-      await fetch(this.slackWebhookUrl, {
+      const res = await fetch(this.slackWebhookUrl, {
         method: "POST",
+        signal: AbortSignal.timeout(10_000),
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           text: `[HALTWING AIRLOCK] ${approval.severity.toUpperCase()}: Agent "${approval.agentId}" paused on ${approval.toolName}`,
@@ -198,8 +256,10 @@ export class ApprovalAirlock {
           ],
         }),
       });
-    } catch {
-      // Fail-closed: Slack notification failure never bypasses approval
+      if (!res.ok) warn(`Slack did not take the alert for ${approval.id} (HTTP ${res.status}). Decide it at ${this.airlockBaseUrl}`);
+    } catch (err) {
+      // The call stays held. The webhook URL is a secret, so it isn't printed.
+      warn(`Slack could not be reached for ${approval.id} (${(err as Error).name}). Decide it at ${this.airlockBaseUrl}`);
     }
   }
 }

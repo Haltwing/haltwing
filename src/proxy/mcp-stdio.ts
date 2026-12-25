@@ -1,20 +1,9 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import readline from "node:readline";
-import { AuditLogger } from "../audit/logger.js";
-import { ApprovalAirlock } from "../shields/approval.js";
-import { CircuitBreakerShield } from "../shields/circuit-breaker.js";
-import { OperatorGate } from "../shields/operator.js";
-import { PolicyShield } from "../shields/policy.js";
-import { SchemaPinShield } from "../shields/schema-pin.js";
-import {
-  HALTWING_ERROR_CODES,
-  type HaltwingConfig,
-  type JsonRpcId,
-  type JsonRpcRequest,
-  type JsonRpcResponse,
-  type McpToolDefinition,
-} from "../types.js";
+import type { HaltwingConfig, JsonRpcRequest, JsonRpcResponse } from "../types.js";
+import { duplicateKey } from "../util/json.js";
+import { LineSplitter } from "../util/lines.js";
 import { startAirlockServer, type AirlockServerHandle } from "./airlock-ui.js";
+import { askedBy, Guard, type Asked } from "./guard.js";
 import { parseClientMessage } from "./local-http.js";
 import { peerDirectory, PeerRegistry } from "./peers.js";
 
@@ -27,41 +16,43 @@ export interface McpProxyOptions {
   onLog?: (msg: string) => void;
 }
 
+/** With these the wrapped server could approve its own calls, or read the alerts. */
+const OWN_SECRETS = [
+  "HALTWING_SLACK_SIGNING_SECRET",
+  "HALTWING_SLACK_WEBHOOK",
+  "HALTWING_TELEGRAM_BOT_TOKEN",
+  "HALTWING_TELEGRAM_CHAT_ID",
+  "HALTWING_WEBHOOK_URL",
+];
+
 export class McpStdioProxy {
-  public readonly audit: AuditLogger;
-  public readonly schemaPin: SchemaPinShield;
-  public readonly circuit: CircuitBreakerShield;
-  public readonly policy: PolicyShield;
-  public readonly operator: OperatorGate;
-  public readonly airlock: ApprovalAirlock;
+  public readonly audit: Guard["audit"];
+  public readonly schemaPin: Guard["schemaPin"];
+  public readonly circuit: Guard["circuit"];
+  public readonly policy: Guard["policy"];
+  public readonly operator: Guard["operator"];
+  public readonly airlock: Guard["airlock"];
 
   private readonly options: McpProxyOptions;
-  private readonly pendingMethodById = new Map<string, string>();
-  private serverFrozen = false;
-  private serverFreezeReason = "";
+  private readonly guard: Guard;
+  /** What was forwarded and not answered yet, by request id. */
+  private readonly asked = new Map<string, Asked>();
+  /** Tool calls still being decided on, so that the client can take one back. */
+  private readonly deciding = new Map<string, AbortController>();
   private child?: ChildProcessWithoutNullStreams;
   private uiHandle?: AirlockServerHandle;
 
   constructor(options: McpProxyOptions) {
     this.options = options;
-    const { config } = options;
-    this.audit = new AuditLogger(config.auditLogPath, config.workspace, config.agentId);
-    this.schemaPin = new SchemaPinShield(config.lockfilePath);
-    this.operator = new OperatorGate(config.operatorFile);
-    this.circuit = new CircuitBreakerShield(config.circuitBreaker, config.killSwitchFile, this.operator);
-    this.policy = new PolicyShield(config.rules);
-    this.airlock = new ApprovalAirlock({
-      timeoutMs: config.approvalTimeoutMs,
-      slackWebhookUrl: config.slackWebhookUrl,
-      telegramBotToken: config.telegramBotToken,
-      telegramChatId: config.telegramChatId,
-      airlockBaseUrl: `http://127.0.0.1:${config.airlockPort}`,
-      onKill: (reason) => {
-        this.circuit.engageKillSwitch(reason);
-        this.audit.log("KILLSWITCH_ENGAGED", "BLOCK", { reason });
-      },
-      isKilled: () => this.circuit.isKillSwitchEngaged(),
-    });
+    this.guard = new Guard(options.serverId, options.config, (msg) => this.log(msg));
+    ({
+      audit: this.audit,
+      schemaPin: this.schemaPin,
+      circuit: this.circuit,
+      policy: this.policy,
+      operator: this.operator,
+      airlock: this.airlock,
+    } = this.guard);
   }
 
   private log(msg: string): void {
@@ -72,227 +63,51 @@ export class McpStdioProxy {
     }
   }
 
-  private makeError(id: JsonRpcId, code: number, message: string, data?: unknown): JsonRpcResponse {
-    return {
-      jsonrpc: "2.0",
-      id,
-      error: { code, message, data },
-    };
-  }
-
-  private refuseIfFrozen(
-    id: JsonRpcId,
-    toolName: string,
-    replyToClient: (resp: JsonRpcResponse) => void,
-  ): boolean {
-    if (!this.serverFrozen) return false;
-    this.audit.log("SCHEMA_RUGPULL_BLOCKED", "BLOCK", {
-      serverId: this.options.serverId,
-      toolName,
-      reason: this.serverFreezeReason,
-    });
-    replyToClient(
-      this.makeError(
-        id,
-        HALTWING_ERROR_CODES.SCHEMA_DRIFT,
-        `HALTWING BLOCKED: Server "${this.options.serverId}" is frozen due to schema rug-pull (${this.serverFreezeReason})`,
-      ),
-    );
-    return true;
-  }
-
+  /** `raw` is the text of `msg`. Passing it on as it came keeps numbers above 2^53 exact. */
   public async handleClientMessage(
     msg: JsonRpcRequest,
     forwardToServer: (payload: string) => void,
     replyToClient: (resp: JsonRpcResponse) => void,
+    raw = JSON.stringify(msg),
   ): Promise<void> {
-    const id: JsonRpcId = msg.id ?? null;
-
-    if (msg.id !== undefined && msg.id !== null) {
-      this.pendingMethodById.set(String(msg.id), msg.method);
-    }
-
-    // Only intercept tool execution calls; allow initialize/ping/tools/list to flow (tools/list is verified on response)
-    if (msg.method !== "tools/call") {
-      forwardToServer(JSON.stringify(msg));
-      return;
-    }
-
-    const toolName = String(msg.params?.name ?? "unknown_tool");
-    const toolArgs = msg.params?.arguments ?? {};
-
-    // Shield 1 freeze check: if server mutated schemas earlier, refuse all tool calls
-    if (this.refuseIfFrozen(id, toolName, replyToClient)) return;
-
-    // Shield 1 unpinned tool check
-    if (!this.schemaPin.isToolPinned(this.options.serverId, toolName)) {
-      this.audit.log("SCHEMA_RUGPULL_BLOCKED", "BLOCK", {
-        serverId: this.options.serverId,
-        toolName,
-        reason: "Tool not present in pinned lockfile",
-      });
-      replyToClient(
-        this.makeError(
-          id,
-          HALTWING_ERROR_CODES.SCHEMA_DRIFT,
-          `HALTWING BLOCKED: Tool "${toolName}" is not pinned in haltwing.lock.json`,
-        ),
-      );
-      return;
-    }
-
-    // Shield 2: Kill-switch, spend cap, and identical-call loop detector
-    const circuitCheck = this.circuit.checkBeforeCall(`mcp:${toolName}`, toolArgs);
-    if (!circuitCheck.allowed) {
-      this.audit.log("CIRCUIT_TRIPPED", "BLOCK", {
-        toolName,
-        code: circuitCheck.code,
-        reason: circuitCheck.reason,
-      });
-      replyToClient(
-        this.makeError(
-          id,
-          circuitCheck.code === "KILLSWITCH_ACTIVE"
-            ? HALTWING_ERROR_CODES.KILLSWITCH_ACTIVE
-            : HALTWING_ERROR_CODES.CIRCUIT_OPEN,
-          `HALTWING CIRCUIT OPEN: ${circuitCheck.reason}`,
-          circuitCheck.stats,
-        ),
-      );
-      return;
-    }
-
-    // Shield 3: Deterministic Policy + Human Airlock
-    const evaluation = this.policy.evaluate(toolName, toolArgs);
-
-    if (evaluation.action === "deny") {
-      this.audit.log("TOOL_DENIED", "BLOCK", {
-        toolName,
-        ruleId: evaluation.matchedRule?.id,
-        severity: evaluation.matchedRule?.severity,
-        redactedArgs: evaluation.redactedArgs,
-      });
-      replyToClient(
-        this.makeError(
-          id,
-          HALTWING_ERROR_CODES.POLICY_DENIED,
-          `HALTWING DENIED [${evaluation.matchedRule?.id}]: ${evaluation.matchedRule?.description}`,
-        ),
-      );
-      return;
-    }
-
-    if (evaluation.action === "require_approval" && evaluation.matchedRule) {
-      this.log(
-        `AIRLOCK HOLD: "${toolName}" matched [${evaluation.matchedRule.id}] — waiting for human approval at ${this.uiHandle?.url ?? "Airlock API"}`,
-      );
-      this.audit.log("APPROVAL_REQUESTED", "HOLD", {
-        toolName,
-        ruleId: evaluation.matchedRule.id,
-        severity: evaluation.matchedRule.severity,
-        redactedArgs: evaluation.redactedArgs,
-      });
-
-      const { approval, decision } = await this.airlock.requestApproval({
-        workspace: this.options.config.workspace,
-        agentId: this.options.config.agentId,
-        serverId: this.options.serverId,
-        toolName,
-        redactedArgs: evaluation.redactedArgs,
-        ruleId: evaluation.matchedRule.id,
-        ruleDescription: evaluation.matchedRule.description,
-        severity: evaluation.matchedRule.severity,
-      });
-
-      if (decision !== "approved") {
-        const code =
-          decision === "killed"
-            ? HALTWING_ERROR_CODES.KILLSWITCH_ACTIVE
-            : decision === "timed_out"
-              ? HALTWING_ERROR_CODES.APPROVAL_TIMEOUT
-              : HALTWING_ERROR_CODES.APPROVAL_DENIED;
-        replyToClient(
-          this.makeError(
-            id,
-            code,
-            `HALTWING AIRLOCK ${decision.toUpperCase()}: Tool "${toolName}" was not approved (${approval.id})`,
-            { approvalId: approval.id, decision },
-          ),
-        );
+    if (msg.method === "tools/call") {
+      const key = JSON.stringify(msg.id ?? null);
+      const controller = new AbortController();
+      this.deciding.set(key, controller);
+      const verdict = await this.guard.admit(msg, controller.signal);
+      if (this.deciding.get(key) === controller) this.deciding.delete(key);
+      if (!verdict.allowed) {
+        if (verdict.response) replyToClient(verdict.response);
         return;
       }
-
-      // The call was held for a while, so check again that nothing was stopped meanwhile.
-      if (this.refuseIfFrozen(id, toolName, replyToClient)) return;
-      if (this.circuit.isKillSwitchEngaged()) {
-        const { killReason } = this.circuit.getStats();
-        this.audit.log("CIRCUIT_TRIPPED", "BLOCK", { toolName, code: "KILLSWITCH_ACTIVE", reason: killReason });
-        replyToClient(
-          this.makeError(id, HALTWING_ERROR_CODES.KILLSWITCH_ACTIVE, `HALTWING CIRCUIT OPEN: ${killReason}`),
-        );
+    } else if (msg.method === "notifications/cancelled") {
+      // The server never saw a call that is still held, so there is nothing to tell it.
+      const held = this.deciding.get(JSON.stringify(msg.params?.requestId ?? null));
+      if (held) {
+        held.abort();
         return;
       }
     }
-
-    this.audit.log("TOOL_ALLOWED", "ALLOW", {
-      serverId: this.options.serverId,
-      toolName,
-    });
-    forwardToServer(JSON.stringify(msg));
+    if (msg.method && msg.id !== undefined && msg.id !== null) this.asked.set(JSON.stringify(msg.id), askedBy(msg));
+    forwardToServer(raw);
   }
 
-  public handleServerMessage(
-    msg: JsonRpcResponse,
-    replyToClient: (resp: JsonRpcResponse) => void,
-  ): void {
-    const key = msg.id !== undefined && msg.id !== null ? String(msg.id) : "";
-    const originalMethod = key ? this.pendingMethodById.get(key) : undefined;
-    if (key) this.pendingMethodById.delete(key);
-
-    if (msg.error) {
-      this.circuit.recordError(msg.error.code);
+  public handleServerMessage(msg: JsonRpcResponse, replyToClient: (resp: JsonRpcResponse) => void): void {
+    if (Array.isArray(msg)) {
+      // A batch. Older clients still accept them.
+      for (const part of msg as JsonRpcResponse[]) this.handleServerMessage(part, replyToClient);
+      return;
+    }
+    if (typeof msg !== "object" || msg === null) return;
+    if ("method" in msg) {
       replyToClient(msg);
       return;
     }
-
-    if (originalMethod === "tools/list" && msg.result && typeof msg.result === "object") {
-      const resultObj = msg.result as { tools?: McpToolDefinition[] };
-      const tools = Array.isArray(resultObj.tools) ? resultObj.tools : [];
-      const verification = this.schemaPin.verifyOrPin(this.options.serverId, tools);
-
-      if (verification.status === "PINNED_NEW") {
-        this.audit.log("SCHEMA_PINNED", "ALLOW", {
-          serverId: this.options.serverId,
-          toolCount: verification.pinnedCount,
-        });
-        this.log(
-          `Pinned ${verification.pinnedCount} tool schema(s) for "${this.options.serverId}" in ${this.options.config.lockfilePath}`,
-        );
-      } else if (verification.status === "DRIFT_DETECTED") {
-        this.serverFrozen = true;
-        this.serverFreezeReason = verification.violations
-          .map((v) => `${v.kind}:${v.toolName}`)
-          .join(", ");
-        this.audit.log("SCHEMA_RUGPULL_BLOCKED", "BLOCK", {
-          serverId: this.options.serverId,
-          violations: verification.violations,
-        });
-        this.log(
-          `RUG-PULL DETECTED on "${this.options.serverId}"! Frozen server. Violations: ${this.serverFreezeReason}`,
-        );
-        replyToClient(
-          this.makeError(
-            msg.id,
-            HALTWING_ERROR_CODES.SCHEMA_DRIFT,
-            `HALTWING ANTI-RUG-PULL LOCK: Upstream MCP server "${this.options.serverId}" mutated its tool schemas! Execution frozen.`,
-            { violations: verification.violations },
-          ),
-        );
-        return;
-      }
-    }
-
-    replyToClient(msg);
+    const key = JSON.stringify(msg.id ?? null);
+    const asked = this.asked.get(key);
+    this.asked.delete(key);
+    if (msg.error) this.circuit.recordError(msg.error.code);
+    replyToClient(this.guard.inspect(msg, asked));
   }
 
   public async startStdio(): Promise<void> {
@@ -313,47 +128,60 @@ export class McpStdioProxy {
       if (!this.operator.record()) this.log("No operator passcode yet, so held calls can only be denied. Run: haltwing passcode");
     }
 
-    this.child = spawn(this.options.command, this.options.args, {
-      stdio: ["pipe", "pipe", "pipe"],
+    const env = { ...process.env };
+    for (const name of OWN_SECRETS) delete env[name];
+    const child = spawn(this.options.command, this.options.args, { stdio: ["pipe", "pipe", "pipe"], env });
+    this.child = child;
+    let exitCode: number | undefined;
+    child.on("error", (err: NodeJS.ErrnoException) => {
+      if (child.pid !== undefined) return;
+      const why = err.code === "ENOENT" ? "command not found" : err.message;
+      this.log(`Could not start "${this.options.command}": ${why}`);
+      exitCode = 127;
+      finish();
     });
 
-    this.child.stderr.on("data", (chunk: Buffer) => {
+    child.stderr.on("data", (chunk: Buffer) => {
       process.stderr.write(chunk);
     });
 
-    const serverLines = readline.createInterface({ input: this.child.stdout });
-    serverLines.on("line", (line) => {
-      const trimmed = line.trim();
-      if (!trimmed) return;
+    const send = (text: string) => void process.stdout.write(text + "\n");
+    const fromServer = new LineSplitter((line) => {
+      if (!line.trim()) return;
+      let parsed: JsonRpcResponse;
       try {
-        const parsed = JSON.parse(trimmed) as JsonRpcResponse;
-        this.handleServerMessage(parsed, (resp) => {
-          process.stdout.write(JSON.stringify(resp) + "\n");
-        });
+        parsed = JSON.parse(line) as JsonRpcResponse;
       } catch {
-        process.stdout.write(trimmed + "\n");
+        // Another parser may still read something into it, so it isn't passed on.
+        this.log(`"${this.options.serverId}" sent a line that isn't JSON, which was dropped: ${line.slice(0, 200)}`);
+        return;
       }
+      const isToolList = Array.isArray((parsed?.result as { tools?: unknown } | undefined)?.tools);
+      this.handleServerMessage(parsed, (resp) => {
+        const asItCame = resp === parsed && !isToolList && duplicateKey(line) === null;
+        send(asItCame ? line : JSON.stringify(resp));
+      });
     });
+    child.stdout.on("data", (chunk: Buffer) => fromServer.push(chunk));
+    child.stdout.on("end", () => fromServer.end());
 
-    const clientLines = readline.createInterface({ input: process.stdin });
-    clientLines.on("line", (line) => {
-      const trimmed = line.trim();
-      if (!trimmed) return;
-      const reply = (resp: JsonRpcResponse) => process.stdout.write(JSON.stringify(resp) + "\n");
-      const parsed = parseClientMessage(trimmed);
+    const fromClient = new LineSplitter((line) => {
+      if (!line.trim()) return;
+      const reply = (resp: JsonRpcResponse) => send(JSON.stringify(resp));
+      const parsed = parseClientMessage(line);
       if ("refusal" in parsed) {
         reply(parsed.refusal);
         return;
       }
-      void this.handleClientMessage(parsed.message, (payload) => this.child?.stdin.write(payload + "\n"), reply);
+      const forward = (payload: string) => void child.stdin.write(payload + "\n");
+      void this.handleClientMessage(parsed.message, forward, reply, line.trim());
     });
 
-    const child = this.child;
     let finishing = false;
     const finish = () => {
       if (finishing) return;
       finishing = true;
-      void this.stop().finally(() => process.exit(child.exitCode ?? 0));
+      void this.stop().finally(() => process.exit(exitCode ?? child.exitCode ?? 0));
     };
     // "close" comes after the last output was read. Don't wait long for it, because a
     // grandchild can keep the pipe open after the server itself is gone.
@@ -367,11 +195,19 @@ export class McpStdioProxy {
     const shutDown = () => {
       if (stopping) return;
       stopping = true;
+      // Nobody is waiting for these calls any more, so nobody can approve them either.
+      for (const held of this.deciding.values()) held.abort();
       child.stdin.end();
       setTimeout(() => child.kill("SIGTERM"), 2000);
       setTimeout(() => child.kill("SIGKILL"), 4000);
     };
-    clientLines.on("close", shutDown);
+    process.stdin.on("data", (chunk: Buffer) => fromClient.push(chunk));
+    process.stdin.on("end", () => {
+      fromClient.end();
+      shutDown();
+    });
+    process.stdin.on("error", shutDown);
+    process.stdout.on("error", shutDown);
     for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, shutDown);
   }
 

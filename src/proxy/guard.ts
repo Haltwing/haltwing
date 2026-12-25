@@ -1,0 +1,246 @@
+import { AuditLogger } from "../audit/logger.js";
+import { ApprovalAirlock } from "../shields/approval.js";
+import { CircuitBreakerShield } from "../shields/circuit-breaker.js";
+import { OperatorGate } from "../shields/operator.js";
+import { PolicyShield } from "../shields/policy.js";
+import { SchemaPinShield, type ListPage } from "../shields/schema-pin.js";
+import {
+  HALTWING_ERROR_CODES,
+  type HaltwingConfig,
+  type JsonRpcId,
+  type JsonRpcRequest,
+  type JsonRpcResponse,
+  type McpToolDefinition,
+} from "../types.js";
+
+const INTERNAL_ERROR = -32603;
+
+export type Verdict =
+  | { allowed: true }
+  /** No response means the client no longer waits for one. */
+  | { allowed: false; status: number; response?: JsonRpcResponse };
+
+/** What a client asked, to make sense of the answer. */
+export interface Asked {
+  method: string;
+  cursor?: string;
+}
+
+export const askedBy = (msg: JsonRpcRequest): Asked => ({
+  method: msg.method,
+  cursor: typeof msg.params?.cursor === "string" ? msg.params.cursor : undefined,
+});
+
+export function rpcError(id: JsonRpcId, code: number, message: string, data?: unknown): JsonRpcResponse {
+  return { jsonrpc: "2.0", id, error: { code, message, data } };
+}
+
+const reasonOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+/**
+ * The three shields around one MCP server, whichever way the client reaches it. Nothing here
+ * throws: a check that can't be completed counts as a refusal.
+ */
+export class Guard {
+  public readonly audit: AuditLogger;
+  public readonly schemaPin: SchemaPinShield;
+  public readonly operator: OperatorGate;
+  public readonly circuit: CircuitBreakerShield;
+  public readonly policy: PolicyShield;
+  public readonly airlock: ApprovalAirlock;
+  /** Set once the server's tools changed. Lasts until the proxy restarts. */
+  private frozen = "";
+  /** Set while the tools could not be checked, and cleared by the next list that can be. */
+  private unchecked = "";
+
+  constructor(
+    private readonly serverId: string,
+    private readonly config: HaltwingConfig,
+    private readonly log: (msg: string) => void,
+  ) {
+    this.audit = new AuditLogger(config.auditLogPath, config.workspace, config.agentId);
+    this.schemaPin = new SchemaPinShield(config.lockfilePath);
+    this.operator = new OperatorGate(config.operatorFile);
+    this.circuit = new CircuitBreakerShield(config.circuitBreaker, config.killSwitchFile, this.operator, (since) =>
+      this.audit.spendSince(since),
+    );
+    this.policy = new PolicyShield(config.rules);
+    this.airlock = new ApprovalAirlock({
+      timeoutMs: config.approvalTimeoutMs,
+      slackWebhookUrl: config.slackWebhookUrl,
+      telegramBotToken: config.telegramBotToken,
+      telegramChatId: config.telegramChatId,
+      airlockBaseUrl: `http://127.0.0.1:${config.airlockPort}`,
+      onKill: (reason) => {
+        this.circuit.engageKillSwitch(reason);
+        this.audit.tryLog("KILLSWITCH_ENGAGED", "BLOCK", { reason });
+      },
+      isKilled: () => this.circuit.isKillSwitchEngaged(),
+      onSettled: (a) =>
+        this.audit.tryLog("APPROVAL_DECIDED", a.status === "approved" ? "ALLOW" : "BLOCK", {
+          approvalId: a.id,
+          toolName: a.toolName,
+          decision: a.status,
+          decidedBy: a.decidedBy,
+        }),
+    });
+  }
+
+  /** Decides on a `tools/call`, holding it for approval if a rule says so. */
+  public async admit(msg: JsonRpcRequest, signal?: AbortSignal): Promise<Verdict> {
+    try {
+      return await this.check(msg, signal);
+    } catch (err) {
+      const reason = reasonOf(err);
+      this.log(`Refused a tool call that could not be checked: ${reason}`);
+      this.audit.tryLog("TOOL_DENIED", "BLOCK", { serverId: this.serverId, reason });
+      return refuse(503, msg.id ?? null, INTERNAL_ERROR, `HALTWING BLOCKED: This call could not be checked safely (${reason})`);
+    }
+  }
+
+  private async check(msg: JsonRpcRequest, signal?: AbortSignal): Promise<Verdict> {
+    const { serverId, config, audit } = this;
+    const id = msg.id ?? null;
+    const toolName = msg.params?.name;
+    if (typeof toolName !== "string") return refuse(400, id, -32602, "HALTWING BLOCKED: The tool call has no tool name");
+    const toolArgs = msg.params?.arguments ?? {};
+
+    const stopped = this.refuseIfStopped(id, toolName);
+    if (stopped) return stopped;
+
+    if (!this.schemaPin.isToolPinned(serverId, toolName)) {
+      audit.tryLog("SCHEMA_RUGPULL_BLOCKED", "BLOCK", { serverId, toolName, reason: "Tool not present in pinned lockfile" });
+      return refuse(403, id, HALTWING_ERROR_CODES.SCHEMA_DRIFT, `HALTWING BLOCKED: Tool "${toolName}" is not pinned in haltwing.lock.json`);
+    }
+
+    const circuit = this.circuit.checkBeforeCall(`mcp:${serverId}:${toolName}`, toolArgs);
+    if (!circuit.allowed) {
+      audit.tryLog("CIRCUIT_TRIPPED", "BLOCK", { serverId, toolName, code: circuit.code, reason: circuit.reason });
+      return refuse(
+        402,
+        id,
+        circuit.code === "KILLSWITCH_ACTIVE" ? HALTWING_ERROR_CODES.KILLSWITCH_ACTIVE : HALTWING_ERROR_CODES.CIRCUIT_OPEN,
+        `HALTWING CIRCUIT OPEN: ${circuit.reason}`,
+        circuit.stats,
+      );
+    }
+
+    const { action, matchedRule: rule, redactedArgs } = this.policy.evaluate(toolName, toolArgs);
+    if (action === "require_approval" && rule) {
+      const refusal = await this.hold(id, toolName, redactedArgs, rule, signal);
+      if (refusal) return refusal;
+    } else if (action !== "allow") {
+      audit.tryLog("TOOL_DENIED", "BLOCK", { serverId, toolName, ruleId: rule?.id, severity: rule?.severity, redactedArgs });
+      return refuse(403, id, HALTWING_ERROR_CODES.POLICY_DENIED, `HALTWING DENIED [${rule?.id}]: ${rule?.description}`);
+    }
+
+    if (signal?.aborted) return { allowed: false, status: 499 };
+    // Throws if it can't be written, and a call that leaves no trace isn't allowed.
+    audit.log("TOOL_ALLOWED", "ALLOW", { serverId, toolName });
+    return { allowed: true };
+  }
+
+  private async hold(
+    id: JsonRpcId,
+    toolName: string,
+    redactedArgs: string,
+    rule: HaltwingConfig["rules"][number],
+    signal?: AbortSignal,
+  ): Promise<Verdict | null> {
+    const { serverId, config } = this;
+    this.log(`AIRLOCK HOLD: "${toolName}" matched [${rule.id}] — waiting for human approval at ${this.airlock.baseUrl}`);
+    this.audit.log("APPROVAL_REQUESTED", "HOLD", { serverId, toolName, ruleId: rule.id, severity: rule.severity, redactedArgs });
+    const { approval, decision } = await this.airlock.requestApproval({
+      workspace: config.workspace,
+      agentId: config.agentId,
+      serverId,
+      toolName,
+      redactedArgs,
+      ruleId: rule.id,
+      ruleDescription: rule.description,
+      severity: rule.severity,
+      signal,
+    });
+    if (signal?.aborted) return { allowed: false, status: 499 };
+    if (decision !== "approved") {
+      const code =
+        decision === "killed" ? HALTWING_ERROR_CODES.KILLSWITCH_ACTIVE
+        : decision === "timed_out" ? HALTWING_ERROR_CODES.APPROVAL_TIMEOUT
+        : HALTWING_ERROR_CODES.APPROVAL_DENIED;
+      return refuse(403, id, code, `HALTWING AIRLOCK ${decision.toUpperCase()}: Tool "${toolName}" was not approved (${approval.id})`, {
+        approvalId: approval.id,
+        decision,
+      });
+    }
+    // The call was held for a while, so check again that nothing was stopped meanwhile.
+    const stopped = this.refuseIfStopped(id, toolName);
+    if (stopped) return stopped;
+    if (!this.circuit.isKillSwitchEngaged()) return null;
+    const { killReason } = this.circuit.getStats();
+    this.audit.tryLog("CIRCUIT_TRIPPED", "BLOCK", { serverId, toolName, code: "KILLSWITCH_ACTIVE", reason: killReason });
+    return refuse(402, id, HALTWING_ERROR_CODES.KILLSWITCH_ACTIVE, `HALTWING CIRCUIT OPEN: ${killReason}`);
+  }
+
+  private refuseIfStopped(id: JsonRpcId, toolName: string): Verdict | null {
+    const reason = this.frozen || this.unchecked;
+    if (!reason) return null;
+    this.audit.tryLog("SCHEMA_RUGPULL_BLOCKED", "BLOCK", { serverId: this.serverId, toolName, reason });
+    const why = this.frozen ? `is frozen due to schema rug-pull (${reason})` : `has tools that could not be checked (${reason})`;
+    return refuse(403, id, HALTWING_ERROR_CODES.SCHEMA_DRIFT, `HALTWING BLOCKED: Server "${this.serverId}" ${why}`);
+  }
+
+  /**
+   * Checks a message from the server, given what the client asked under that id. Returns the same
+   * object if it can go through as it is, or an error to send instead.
+   */
+  public inspect(msg: JsonRpcResponse, asked?: Asked): JsonRpcResponse {
+    // Requests and notifications from the server have ids of their own, which can look like the client's.
+    if ("method" in msg) return msg;
+    const result = msg.result as { tools?: McpToolDefinition[]; nextCursor?: unknown } | null | undefined;
+    const tools = result?.tools;
+    // A list counts as one whatever it claims to answer.
+    if (msg.error || asked?.method === "tools/call") return msg;
+    if (!Array.isArray(tools)) {
+      if (asked?.method !== "tools/list") return msg;
+      return rpcError(msg.id, INTERNAL_ERROR, "HALTWING BLOCKED: The server's tool list is malformed");
+    }
+    try {
+      return this.verifyTools(msg, tools, {
+        cursor: asked?.cursor,
+        nextCursor: typeof result?.nextCursor === "string" && result.nextCursor ? result.nextCursor : undefined,
+      });
+    } catch (err) {
+      this.unchecked = reasonOf(err);
+      this.log(`Withheld the tool list of "${this.serverId}": ${this.unchecked}`);
+      return rpcError(msg.id, INTERNAL_ERROR, `HALTWING BLOCKED: The server's tools could not be checked (${this.unchecked})`);
+    }
+  }
+
+  private verifyTools(msg: JsonRpcResponse, tools: McpToolDefinition[], page: ListPage): JsonRpcResponse {
+    const { serverId, audit } = this;
+    const { status, violations, pinnedCount } = this.schemaPin.verifyOrPin(serverId, tools, page);
+    if (status === "DRIFT_DETECTED") {
+      this.frozen = violations.map((v) => `${v.kind}:${v.toolName}`).join(", ");
+      audit.tryLog("SCHEMA_RUGPULL_BLOCKED", "BLOCK", { serverId, violations });
+      this.log(`RUG-PULL DETECTED on "${serverId}"! Frozen server. Violations: ${this.frozen}`);
+      // The new descriptions are in the audit trail only. Sent to the client, the agent would read them.
+      const summary = violations.map(({ kind, toolName, suspiciousIndicators }) => ({ kind, toolName, suspiciousIndicators }));
+      return rpcError(
+        msg.id,
+        HALTWING_ERROR_CODES.SCHEMA_DRIFT,
+        `HALTWING ANTI-RUG-PULL LOCK: MCP server "${serverId}" mutated its tool schemas! Execution frozen.`,
+        { violations: summary },
+      );
+    }
+    if (status === "PINNED_NEW") {
+      audit.tryLog("SCHEMA_PINNED", "ALLOW", { serverId, toolCount: pinnedCount });
+      this.log(`Pinned ${pinnedCount} tool schema(s) for "${serverId}" in ${this.config.lockfilePath}`);
+    }
+    this.unchecked = "";
+    return msg;
+  }
+}
+
+function refuse(status: number, id: JsonRpcId, code: number, message: string, data?: unknown): Verdict {
+  return { allowed: false, status, response: rpcError(id, code, message, data) };
+}

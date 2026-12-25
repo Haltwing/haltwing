@@ -3,7 +3,7 @@ import type { PendingApproval } from "../types.js";
 export interface TelegramBridgeOptions {
   botToken: string;
   chatId: string;
-  /** Return false if the decision had no effect. */
+  /** Return "unknown" if another proxy may hold the call, or "refused" (or false) if nothing changed. */
   onDecision: (approvalId: string, decision: "approved" | "denied" | "killed", decidedBy: string) => unknown;
   apiBaseUrl?: string;
 }
@@ -18,6 +18,18 @@ interface TelegramUpdate {
   };
 }
 
+const POLL_MS = 1000;
+const TIMEOUT_MS = 10_000;
+/** How long an answer for another proxy stays in the shared inbox before anyone may clear it. */
+const FOREIGN_MS = 30_000;
+
+const pause = (ms: number) => new Promise<void>((r) => setTimeout(r, ms).unref());
+const warn = (msg: string) => void process.stderr.write(`[haltwing] ${msg}\n`);
+
+/**
+ * Every proxy on a config polls the same bot, and Telegram hands each answer out until someone
+ * confirms it. So each proxy handles its own calls, and leaves the rest for the others to see.
+ */
 export class TelegramApprovalBridge {
   private readonly botToken: string;
   private readonly chatId: string;
@@ -26,6 +38,9 @@ export class TelegramApprovalBridge {
   private polling = false;
   private offset = 0;
   private stopRequested = false;
+  private readonly handled = new Set<number>();
+  /** When each answer for another proxy was first seen here. */
+  private readonly foreign = new Map<number, number>();
 
   constructor(options: TelegramBridgeOptions) {
     this.botToken = options.botToken;
@@ -39,6 +54,7 @@ export class TelegramApprovalBridge {
   }
 
   public async sendApprovalCard(approval: PendingApproval): Promise<void> {
+    this.ensurePolling();
     const text = [
       `HALTWING AIRLOCK [${approval.severity.toUpperCase()}]`,
       `Agent: ${approval.agentId}`,
@@ -51,8 +67,9 @@ export class TelegramApprovalBridge {
     ].join("\n");
 
     try {
-      await fetch(this.endpoint("sendMessage"), {
+      const res = await fetch(this.endpoint("sendMessage"), {
         method: "POST",
+        signal: AbortSignal.timeout(TIMEOUT_MS),
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           chat_id: this.chatId,
@@ -68,9 +85,10 @@ export class TelegramApprovalBridge {
           },
         }),
       });
-      this.ensurePolling();
-    } catch {
-      // Fail-closed: notification failure never bypasses approval
+      if (!res.ok) warn(`Telegram did not take the alert for ${approval.id} (HTTP ${res.status}). Decide it in the console.`);
+    } catch (err) {
+      // The call stays held. The URL holds the bot token, so it isn't printed.
+      warn(`Telegram could not be reached for ${approval.id} (${(err as Error).name}). Decide it in the console.`);
     }
   }
 
@@ -88,35 +106,54 @@ export class TelegramApprovalBridge {
 
   private async pollLoop(): Promise<void> {
     while (!this.stopRequested) {
+      let wait = POLL_MS;
       try {
-        const res = await fetch(
-          this.endpoint(`getUpdates?timeout=15&offset=${this.offset}&allowed_updates=["callback_query"]`),
-        );
-        if (!res.ok) {
-          await new Promise((r) => setTimeout(r, 2000));
-          continue;
-        }
-        const json = (await res.json()) as { ok?: boolean; result?: TelegramUpdate[] };
-        const updates = json.result ?? [];
-        for (const u of updates) {
-          this.offset = Math.max(this.offset, u.update_id + 1);
-          await this.handleCallback(u);
-        }
+        // Short polls: Telegram cancels one long poll as soon as another proxy starts its own.
+        const res = await fetch(this.endpoint(`getUpdates?timeout=0&offset=${this.offset}&allowed_updates=["callback_query"]`), {
+          signal: AbortSignal.timeout(TIMEOUT_MS),
+        });
+        if (res.ok) await this.handleUpdates(((await res.json()) as { result?: TelegramUpdate[] }).result ?? []);
+        else wait = 2000;
       } catch {
-        await new Promise((r) => setTimeout(r, 2000));
+        wait = 2000;
       }
+      // Uneven, so that proxies started together don't keep polling at the same moment.
+      await pause(wait * (0.75 + Math.random() / 2));
     }
     this.polling = false;
   }
 
+  private async handleUpdates(updates: TelegramUpdate[]): Promise<void> {
+    const now = performance.now();
+    for (const update of updates) {
+      const id = update.update_id;
+      if (this.handled.has(id) || this.foreign.has(id)) continue;
+      if ((await this.handle(update)) === "unknown") this.foreign.set(id, now);
+      else this.handled.add(id);
+    }
+    // Confirm everything up to the first answer that another proxy may still need.
+    for (const { update_id: id } of updates) {
+      const since = this.foreign.get(id);
+      if (since !== undefined && now - since < FOREIGN_MS) break;
+      this.offset = id + 1;
+      this.foreign.delete(id);
+      this.handled.delete(id);
+    }
+  }
+
+  /** Whether the update was a valid button press from the configured chat. */
   public async handleCallback(update: TelegramUpdate): Promise<boolean> {
+    return (await this.handle(update)) !== "ignored";
+  }
+
+  private async handle(update: TelegramUpdate): Promise<"decided" | "unknown" | "ignored"> {
     const cb = update.callback_query;
-    if (!cb || !cb.data) return false;
+    if (!cb || !cb.data) return "ignored";
 
     // Strict authorization check: only accept button presses from the configured chat
     const incomingChatId = String(cb.message?.chat?.id ?? "");
     if (incomingChatId !== this.chatId) {
-      return false;
+      return "ignored";
     }
 
     const [action, approvalId] = cb.data.split(":");
@@ -124,14 +161,16 @@ export class TelegramApprovalBridge {
       !approvalId ||
       (action !== "approved" && action !== "denied" && action !== "killed")
     ) {
-      return false;
+      return "ignored";
     }
 
     const actor = cb.from?.username
       ? `telegram:@${cb.from.username}`
       : `telegram:${cb.from?.first_name ?? "operator"}`;
 
-    const applied = this.onDecision(approvalId, action, actor) !== false;
+    const result = this.onDecision(approvalId, action, actor);
+    if (result === "unknown") return "unknown";
+    const applied = result !== false && result !== "refused";
     const outcome = applied
       ? `${action.toUpperCase()} by ${actor}`
       : `NOT ${action.toUpperCase()}: already resolved, or the kill switch is on`;
@@ -140,6 +179,7 @@ export class TelegramApprovalBridge {
     try {
       await fetch(this.endpoint("answerCallbackQuery"), {
         method: "POST",
+        signal: AbortSignal.timeout(TIMEOUT_MS),
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           callback_query_id: cb.id,
@@ -149,6 +189,7 @@ export class TelegramApprovalBridge {
       if (cb.message?.message_id) {
         await fetch(this.endpoint("editMessageText"), {
           method: "POST",
+          signal: AbortSignal.timeout(TIMEOUT_MS),
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             chat_id: this.chatId,
@@ -160,6 +201,6 @@ export class TelegramApprovalBridge {
     } catch {
       // Ignore UI update failures
     }
-    return true;
+    return "decided";
   }
 }

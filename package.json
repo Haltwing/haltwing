@@ -1,6 +1,6 @@
 {
   "name": "haltwing",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Zero-dependency local MCP & AI-agent firewall: anti-rug-pull schema pinning, hard spend/429 kill-switch, and 1-tap Slack/web approval airlock.",
   "type": "module",
   "bin": {
@@ -12,6 +12,7 @@
   "files": [
     "dist/src",
     "README.md",
+    "CHANGELOG.md",
     "haltwing.config.example.json",
     "LICENSE",
     "skills"

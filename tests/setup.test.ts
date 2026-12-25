@@ -86,6 +86,34 @@ test("setup protects every local server, and undo puts each file back exactly", 
   assert.equal(fs.statSync(path.join(first, "claude-desktop.json")).mode & 0o777, 0o600);
 });
 
+test("after an upgrade, setup moves servers to the new version, and changes nothing if the config has a mistake", (t) => {
+  const { write, run } = fakeHome(t);
+  const file = write(".cursor/mcp.json", { mcpServers: { db: { command: "node", args: ["db.js"], env: { A: "b" } } } });
+  run("setup", "--yes");
+  const current = fs.readFileSync(file, "utf8");
+  const { version } = read(path.resolve(HERE, "../../package.json"));
+  const at = (v: string) => current.replaceAll(`runtime/${version}/`, `runtime/${v}/`);
+
+  fs.writeFileSync(file, at("0.0.9"));
+  const config = write(".haltwing/haltwing.config.json", { circuitBreaker: { maxSpendUsdPerDay: "ten" } });
+  const refused = run("setup", "--yes");
+  assert.equal(refused.code, 1);
+  assert.match(refused.out, /maxSpendUsdPerDay must be a number/);
+  assert.equal(fs.readFileSync(file, "utf8"), at("0.0.9"));
+
+  fs.writeFileSync(config, "{}");
+  const updated = run("setup", "--yes");
+  assert.match(updated.out, /update\s+db[\s\S]*Restart the apps/);
+  assert.equal(fs.readFileSync(file, "utf8"), current, "the same entry, running the new version");
+
+  fs.writeFileSync(file, at("999.0.0"));
+  assert.match(run("setup", "--yes").out, /protected\s+db/);
+  assert.equal(fs.readFileSync(file, "utf8"), at("999.0.0"), "an old copy of the tool doesn't move them back");
+  fs.writeFileSync(file, at("0.0.9"));
+  run("setup", "--undo", "--yes");
+  assert.deepEqual(read(file).mcpServers.db, { command: "node", args: ["db.js"], env: { A: "b" } });
+});
+
 test("setup leaves unreadable files alone, follows links, and doesn't undo what you wrapped by hand", (t) => {
   const { home, write, run } = fakeHome(t);
   const broken = write(`${DESKTOP}/claude_desktop_config.json`, '{ "mcpServers": { // comment\n } }');

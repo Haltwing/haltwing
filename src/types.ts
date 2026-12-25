@@ -22,8 +22,10 @@ export interface JsonRpcResponse {
 
 export interface McpToolDefinition {
   name: string;
+  title?: string;
   description?: string;
   inputSchema?: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
   annotations?: Record<string, unknown>;
 }
 
@@ -32,6 +34,8 @@ export interface PinnedToolRecord {
   sha256: string;
   description: string;
   inputSchemaJson: string;
+  /** Hash of the title, annotations and output schema, or null if there are none. */
+  extrasSha256?: string | null;
   pinnedAt: string;
 }
 
@@ -41,9 +45,16 @@ export interface ServerPinRecord {
   tools: Record<string, PinnedToolRecord>;
 }
 
+/** Where logins to a remote server go. Holds no secrets: a client id is public. */
+export interface LoginPin {
+  issuer: string;
+  clients: Array<{ clientId: string; redirectUris: string[]; callback: string }>;
+}
+
 export interface SchemaLockfile {
   version: 1;
   servers: Record<string, ServerPinRecord>;
+  logins?: Record<string, LoginPin>;
 }
 
 export interface SchemaDriftViolation {

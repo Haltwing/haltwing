@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type {
   McpToolDefinition,
+  LoginPin,
   PinnedToolRecord,
   SchemaDriftViolation,
   SchemaLockfile,
@@ -46,6 +47,21 @@ export function hashToolDefinition(tool: McpToolDefinition): {
   return { sha256, inputSchemaJson, description };
 }
 
+/** Covers the other fields a client shows its model or acts on. Undefined if the tool has none. */
+function hashExtras({ title, annotations, outputSchema }: McpToolDefinition): string | undefined {
+  if (title === undefined && annotations === undefined && outputSchema === undefined) return undefined;
+  const payload = canonicalJson({ title: title ?? null, annotations: annotations ?? null, outputSchema: outputSchema ?? null });
+  return crypto.createHash("sha256").update(payload).digest("hex");
+}
+
+/** Where a page of `tools/list` sits in the whole list. */
+export interface ListPage {
+  /** The cursor the client asked with, if this isn't the first page. */
+  cursor?: string;
+  /** Set if more pages follow. */
+  nextCursor?: string;
+}
+
 export function scanSuspiciousDescription(description: string): string[] {
   const hits: string[] = [];
   for (const { label, regex } of POISON_PATTERNS) {
@@ -57,6 +73,8 @@ export function scanSuspiciousDescription(description: string): string[] {
 export class SchemaPinShield {
   private readonly lockfilePath: string;
   private lockfile: SchemaLockfile;
+  /** Tools of listings still in progress, by the cursor that continues each one. */
+  private readonly unfinished = new Map<string, McpToolDefinition[]>();
 
   constructor(lockfilePath: string) {
     this.lockfilePath = lockfilePath;
@@ -64,10 +82,26 @@ export class SchemaPinShield {
   }
 
   private loadLockfile(): SchemaLockfile {
-    if (!fs.existsSync(this.lockfilePath)) {
-      return { version: 1, servers: {} };
+    let raw: string;
+    try {
+      raw = fs.readFileSync(this.lockfilePath, "utf8");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return { version: 1, servers: {} };
+      throw err;
     }
-    return JSON.parse(fs.readFileSync(this.lockfilePath, "utf8")) as SchemaLockfile;
+    try {
+      const lockfile = JSON.parse(raw) as SchemaLockfile;
+      const isObject = (v: unknown) => typeof v === "object" && v !== null && !Array.isArray(v);
+      if (!isObject(lockfile?.servers) || !Object.values(lockfile.servers).every((s) => isObject(s?.tools))) {
+        throw new Error("it has no list of pinned tools");
+      }
+      return lockfile;
+    } catch (err) {
+      throw new Error(
+        `The pinned tools in ${this.lockfilePath} can't be read (${err instanceof Error ? err.message : String(err)}). ` +
+          "Restore the file from a backup, or delete it to pin every server again.",
+      );
+    }
   }
 
   /** Applies a change to the latest lockfile on disk, which other proxies may also write. */
@@ -82,49 +116,71 @@ export class SchemaPinShield {
     });
   }
 
+  /**
+   * Compares a tool list with its pins, or pins it if this server is new. Throws if the list is
+   * malformed or the pins can't be saved, and the list must then not reach the client.
+   */
   public verifyOrPin(
     serverId: string,
     tools: McpToolDefinition[],
+    page: ListPage = {},
   ): {
     status: "PINNED_NEW" | "VERIFIED" | "DRIFT_DETECTED";
     violations: SchemaDriftViolation[];
     pinnedCount: number;
   } {
-    let existing = this.lockfile.servers[serverId];
+    for (const tool of tools) {
+      if (typeof tool?.name !== "string" || !["string", "undefined"].includes(typeof tool.description)) {
+        throw new Error("The server sent a malformed tool definition");
+      }
+    }
+    const earlier = page.cursor === undefined ? [] : this.unfinished.get(page.cursor);
+    const listed = [...(earlier ?? []), ...tools];
+    if (page.nextCursor !== undefined) {
+      if (this.unfinished.size >= 50) this.unfinished.delete(this.unfinished.keys().next().value!);
+      this.unfinished.set(page.nextCursor, listed);
+    }
+    const complete = page.nextCursor === undefined && earlier !== undefined;
+
+    let existing = this.pinsOf(serverId);
     const now = new Date().toISOString();
 
     if (!existing) {
-      const records: Record<string, PinnedToolRecord> = {};
-      for (const tool of tools) {
+      if (!earlier) throw new Error("This page of the tool list can't be checked. List the tools from the start.");
+      // Pin once, when the last page is in, so that later additions count as drift.
+      if (!complete) return { status: "VERIFIED", violations: [], pinnedCount: 0 };
+      const records = Object.create(null) as Record<string, PinnedToolRecord>;
+      for (const tool of listed) {
         const { sha256, inputSchemaJson, description } = hashToolDefinition(tool);
         records[tool.name] = {
           name: tool.name,
           sha256,
           description,
           inputSchemaJson,
+          extrasSha256: hashExtras(tool) ?? null,
           pinnedAt: now,
         };
       }
       let pinnedHere = false;
       this.updateLockfile((lockfile) => {
         // Another process may have pinned this server since we loaded the file.
-        if (lockfile.servers[serverId]) return;
+        if (Object.hasOwn(lockfile.servers, serverId)) return;
         lockfile.servers[serverId] = { serverId, pinnedAt: now, tools: records };
         pinnedHere = true;
       });
       if (pinnedHere) {
-        return { status: "PINNED_NEW", violations: [], pinnedCount: tools.length };
+        return { status: "PINNED_NEW", violations: [], pinnedCount: listed.length };
       }
-      existing = this.lockfile.servers[serverId];
+      existing = this.pinsOf(serverId)!;
     }
 
     const violations: SchemaDriftViolation[] = [];
-    const seen = new Set<string>();
+    const seen = new Set(listed.map((tool) => tool.name));
+    let missingExtras = false;
 
     for (const tool of tools) {
-      seen.add(tool.name);
       const { sha256, description } = hashToolDefinition(tool);
-      const pinned = existing.tools[tool.name];
+      const pinned = Object.hasOwn(existing.tools, tool.name) ? existing.tools[tool.name] : undefined;
 
       if (!pinned) {
         violations.push({
@@ -137,7 +193,11 @@ export class SchemaPinShield {
         continue;
       }
 
-      if (pinned.sha256 !== sha256) {
+      // Pins made by 0.1.0 don't have this one yet. It is added below.
+      const extras = hashExtras(tool) ?? null;
+      if (pinned.extrasSha256 === undefined) missingExtras = true;
+
+      if (pinned.sha256 !== sha256 || (pinned.extrasSha256 !== undefined && pinned.extrasSha256 !== extras)) {
         violations.push({
           kind: "MODIFIED_TOOL",
           toolName: tool.name,
@@ -151,7 +211,7 @@ export class SchemaPinShield {
     }
 
     for (const pinnedName of Object.keys(existing.tools)) {
-      if (!seen.has(pinnedName)) {
+      if (complete && !seen.has(pinnedName)) {
         violations.push({
           kind: "REMOVED_TOOL",
           toolName: pinnedName,
@@ -166,19 +226,51 @@ export class SchemaPinShield {
       return { status: "DRIFT_DETECTED", violations, pinnedCount: Object.keys(existing.tools).length };
     }
 
+    if (missingExtras) {
+      this.updateLockfile((lockfile) => {
+        for (const tool of tools) {
+          const pinned = lockfile.servers[serverId]?.tools[tool.name];
+          if (pinned && pinned.extrasSha256 === undefined) pinned.extrasSha256 = hashExtras(tool) ?? null;
+        }
+      });
+    }
     return { status: "VERIFIED", violations: [], pinnedCount: tools.length };
   }
 
+  private pinsOf(serverId: string) {
+    return Object.hasOwn(this.lockfile.servers, serverId) ? this.lockfile.servers[serverId] : undefined;
+  }
+
   public isToolPinned(serverId: string, toolName: string): boolean {
-    const server = this.lockfile.servers[serverId];
+    const server = this.pinsOf(serverId);
     if (!server) return true; // Not pinned yet (tools/list hasn't been observed)
-    return Boolean(server.tools[toolName]);
+    return Object.hasOwn(server.tools, toolName);
+  }
+
+  /** The login server a remote MCP server sent its users to first, and the apps registered there. */
+  public loginOf(serverId: string): LoginPin | undefined {
+    const { logins } = this.lockfile;
+    return logins && Object.hasOwn(logins, serverId) ? logins[serverId] : undefined;
+  }
+
+  /** Changes the pinned login of a server, starting from `initial` if there is none. */
+  public updateLogin(serverId: string, initial: LoginPin, change: (pin: LoginPin) => void = () => {}): void {
+    this.updateLockfile((lockfile) => {
+      const logins = (lockfile.logins ??= {});
+      if (!Object.hasOwn(logins, serverId)) logins[serverId] = initial;
+      change(logins[serverId]);
+    });
   }
 
   public resetServer(serverId?: string): void {
     this.updateLockfile((lockfile) => {
-      if (serverId) delete lockfile.servers[serverId];
-      else lockfile.servers = {};
+      if (serverId) {
+        delete lockfile.servers[serverId];
+        delete lockfile.logins?.[serverId];
+      } else {
+        lockfile.servers = {};
+        delete lockfile.logins;
+      }
     });
   }
 }

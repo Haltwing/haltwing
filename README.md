@@ -1,7 +1,7 @@
 # HALTWING
 
 **Zero-dependency local MCP & AI-Agent Kill-Switch Firewall.**  
-Stop destructive tool calls (`DROP TABLE`, rogue Stripe refunds, `.env` exfiltration), block MCP schema rug-pulls, and sever overnight `429` runaway token loops—in `<3ms`, while keeping raw credentials local.
+Stop destructive tool calls (`DROP TABLE`, rogue Stripe refunds, `.env` exfiltration), block MCP schema rug-pulls, and sever overnight `429` runaway token loops, while keeping raw credentials local.
 
 ---
 
@@ -9,13 +9,13 @@ Stop destructive tool calls (`DROP TABLE`, rogue Stripe refunds, `.env` exfiltra
 
 1. **Anti-Rug-Pull MCP Schema Pinning**
    - Intercepts MCP `tools/list` responses over both `stdio` and Streamable HTTP/SSE and writes canonical SHA-256 tool hashes to `haltwing.lock.json`.
-   - If a third-party MCP server silently mutates a tool description or injects hidden prompt instructions later, Haltwing **freezes the server immediately** and surfaces the exact diff.
+   - If a third-party MCP server silently mutates a tool description or injects hidden prompt instructions later, Haltwing **freezes the server immediately** and writes the exact change to the audit log.
 2. **Hard-Stop Spend & `429` Loop Circuit Breaker**
    - Drop-in OpenAI/Anthropic HTTP proxy + MCP identical-call loop detector.
    - Enforces real-time hourly/daily USD caps, cuts off infinite `429` retry storms with HTTP `402`, and supports a global instant `haltwing kill` switch.
 3. **Fail-Closed Human Airlock (Web Console + Telegram + Slack)**
    - Holds high-risk tool calls (`DROP TABLE`, `DELETE FROM`, Stripe refunds, bulk emails) open until a human clicks **`[APPROVE ONCE]`**, **`[DENY]`**, or **`[KILL AGENT]`**.
-   - **Telegram 1-tap phone approvals** work via outbound long-polling (zero ngrok/port forwarding needed), with strict chat-ID authorization.
+   - **Telegram 1-tap phone approvals** work via outbound polling (zero ngrok/port forwarding needed), with strict chat-ID authorization.
    - **Slack Interactive Webhooks** (`POST /api/webhooks/slack`) verify HMAC-SHA256 `X-Slack-Signature` headers.
    - Auto-redacts API keys/JWTs before sending approval cards and writes an append-only **SHA-256 hash-chained audit trail** (`haltwing.audit.jsonl`).
 
@@ -40,7 +40,7 @@ npx haltwing init
 # Wrap any stdio MCP server
 npx haltwing wrap --name prod-postgres -- npx -y @modelcontextprotocol/server-postgres "$DATABASE_URL"
 
-# Proxy any remote Streamable HTTP / SSE MCP server (n8n, Stripe MCP, Supabase MCP)
+# Proxy any remote Streamable HTTP MCP server (n8n, Stripe MCP, Supabase MCP)
 npx haltwing mcp-http --name remote-crm --upstream https://remote-mcp.example.com/mcp --port 8789
 
 # Run the drop-in OpenAI / Anthropic spend & 429 loop proxy
@@ -53,6 +53,10 @@ npx haltwing reset
 # Cryptographically verify tamper-evident audit logs
 npx haltwing verify-audit
 ```
+
+### Upgrading from 0.1.0
+
+0.2.0 is a security release. If you ran `setup`, run `npx haltwing@latest setup` and restart your apps. Until then they keep running the old version. What else may change is in the [changelog](https://github.com/Haltwing/haltwing/blob/main/CHANGELOG.md).
 
 ### Enable 1-Tap Phone Approvals via Telegram (Zero Port Forwarding)
 
@@ -69,6 +73,22 @@ npx haltwing wrap --name prod-postgres -- ...
 Approving a held call or resetting the kill switch needs a signature made from your passcode. Only the public key is stored, so an agent that can reach the local API or read your files can't approve its own calls. Denying and stopping never need a passcode.
 
 An agent that can run any command as you can still go around Haltwing, for example by editing the app's MCP config or talking to your database directly. If that matters, run the agent in a container or as another user. The full list of limits is at [haltwing.com/docs/security](https://haltwing.com/docs/security).
+
+### When something goes wrong
+
+A call that can't be checked, logged or approved is refused, never let through:
+
+- **Disk full, or the audit log or lockfile can't be written:** calls are refused and new or changed tool lists are withheld until it works again.
+- **Nobody answers in time, the computer slept past the deadline, or the client or proxy is gone:** the held call is dropped. Approving it later does nothing.
+- **Slack or Telegram can't be reached:** the call stays held. Decide in the web console, or it times out.
+- **The config has a mistake,** such as an unknown action or a cap that isn't a number: Haltwing says which setting and doesn't start. `haltwing kill` still works.
+- **The remote server redirects to another host:** the call isn't sent there.
+
+### Remote servers that need a login
+
+Point your app at the local address that `mcp-http` prints, and log in as usual. The browser opens the server's own login page and ends on your app's page. Haltwing passes codes and tokens along without storing or logging them.
+
+The login server is pinned in the lockfile the first time. If the MCP server later names another one, logins stop. If the change is right, run `npx haltwing unpin remote-crm` and restart the proxy. Servers that publish no login details (RFC 8414) aren't supported.
 
 ### Check pull requests
 

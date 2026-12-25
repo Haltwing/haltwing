@@ -6,9 +6,46 @@ import { withFileLock } from "../util/file-lock.js";
 
 const GENESIS_HASH = "0".repeat(64);
 const DAY_MS = 24 * 60 * 60 * 1000;
+const READ_BYTES = 8 * 1024 * 1024;
 
 function computeEntryHash(payload: Omit<AuditEntry, "hash">): string {
   return crypto.createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+}
+
+/**
+ * Calls `onLine` for every complete line from byte `start`, and returns where the last one ended.
+ * Reads in pieces, because a log that grew for months doesn't fit in one string.
+ */
+function readLines(filePath: string, start: number, onLine: (line: string) => void): number {
+  const fd = fs.openSync(filePath, "r");
+  try {
+    let at = start;
+    let buf = Buffer.alloc(Math.min(READ_BYTES, Math.max(1, fs.fstatSync(fd).size - start)));
+    for (;;) {
+      const got = fs.readSync(fd, buf, 0, buf.length, at);
+      const end = buf.subarray(0, got).lastIndexOf(0x0a) + 1;
+      if (end === 0) {
+        if (got < buf.length) return at;
+        buf = Buffer.alloc(buf.length * 2); // One line longer than the buffer.
+        continue;
+      }
+      for (const line of buf.toString("utf8", 0, end).split("\n")) {
+        if (line.trim()) onLine(line);
+      }
+      at += end;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** A hand-edited log can hold anything. Only entries with the right shape are used. */
+function isEntry(value: unknown): value is AuditEntry {
+  const e = value as AuditEntry | null;
+  return (
+    typeof e === "object" && e !== null && Number.isSafeInteger(e.seq) && typeof e.hash === "string" &&
+    typeof e.timestamp === "string" && typeof e.event === "string" && typeof e.decision === "string"
+  );
 }
 
 /**
@@ -25,6 +62,7 @@ export class AuditLogger {
   private readonly spend: Array<{ ts: number; usd: number }> = [];
   /** Bytes of the file already reflected in the fields above. */
   private offset = 0;
+  private lastWriteFailed = false;
 
   constructor(filePath: string, workspace: string, agentId: string) {
     this.filePath = filePath;
@@ -42,24 +80,15 @@ export class AuditLogger {
       this.offset = size;
       return false;
     }
-    const buf = Buffer.alloc(size - this.offset);
-    const fd = fs.openSync(this.filePath, "r");
-    try {
-      fs.readSync(fd, buf, 0, buf.length, this.offset);
-    } finally {
-      fs.closeSync(fd);
-    }
-    const end = buf.lastIndexOf(0x0a) + 1;
-    for (const line of buf.toString("utf8", 0, end).split("\n")) {
-      if (!line.trim()) continue;
+    this.offset = readLines(this.filePath, this.offset, (line) => {
       try {
-        this.remember(JSON.parse(line) as AuditEntry);
+        const entry = JSON.parse(line) as unknown;
+        if (isEntry(entry)) this.remember(entry);
       } catch {
         // Leave intact so verifyAuditLog catches corruption explicitly
       }
-    }
-    this.offset += end;
-    return end < buf.length;
+    });
+    return this.offset < size;
   }
 
   private remember(entry: AuditEntry): void {
@@ -68,16 +97,19 @@ export class AuditLogger {
     this.recent.push(entry);
     if (this.recent.length > 200) this.recent.shift();
     const usd = entry.details?.costUsd;
-    if (typeof usd === "number" && usd > 0) this.spend.push({ ts: Date.parse(entry.timestamp), usd });
+    const ts = Date.parse(entry.timestamp);
+    if (typeof usd === "number" && usd > 0 && Number.isFinite(ts)) this.spend.push({ ts, usd });
   }
 
+  /** Throws if the entry can't be written. Whatever it was going to allow must then not happen. */
   public log(
     event: AuditEntry["event"],
     decision: AuditEntry["decision"],
     details: Record<string, unknown>,
   ): AuditEntry {
+    this.lastWriteFailed = true;
     fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
-    return withFileLock(this.filePath, () => {
+    const written = withFileLock(this.filePath, () => {
       const endsMidLine = this.sync();
       const base: Omit<AuditEntry, "hash"> = {
         seq: this.seq + 1,
@@ -90,11 +122,51 @@ export class AuditLogger {
         prevHash: this.lastHash,
       };
       const entry: AuditEntry = { ...base, hash: computeEntryHash(base) };
-      fs.appendFileSync(this.filePath, `${endsMidLine ? "\n" : ""}${JSON.stringify(entry)}\n`, "utf8");
+      this.append(`${endsMidLine ? "\n" : ""}${JSON.stringify(entry)}\n`);
       this.offset = fs.statSync(this.filePath).size;
       this.remember(entry);
       return entry;
     });
+    this.lastWriteFailed = false;
+    return written;
+  }
+
+  /** On a full disk only part of a line may fit, which would break the chain. Takes it back out. */
+  private append(text: string): void {
+    const fd = fs.openSync(this.filePath, "a");
+    const before = fs.fstatSync(fd).size;
+    try {
+      fs.writeFileSync(fd, text, "utf8");
+    } catch (err) {
+      fs.ftruncateSync(fd, before);
+      throw err;
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  /** For entries that report a block, or something that already happened: never throws. */
+  public tryLog(...entry: Parameters<AuditLogger["log"]>): void {
+    try {
+      this.log(...entry);
+    } catch (err) {
+      process.stderr.write(`[haltwing] Could not write the audit log, so nothing will be allowed: ${String(err)}\n`);
+    }
+  }
+
+  /** For work that is only logged once it is done. Throws if that is bound to fail. */
+  public ensureWritable(): void {
+    fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
+    fs.accessSync(path.dirname(this.filePath), fs.constants.W_OK);
+    if (fs.existsSync(this.filePath)) fs.accessSync(this.filePath, fs.constants.W_OK);
+    if (!this.lastWriteFailed) return;
+    const probe = `${this.filePath}.${process.pid}.probe`;
+    try {
+      fs.writeFileSync(probe, "x".repeat(4096));
+    } finally {
+      fs.rmSync(probe, { force: true });
+    }
+    this.lastWriteFailed = false;
   }
 
   /** LLM spend recorded in this log since `sinceMs`, by any proxy that writes to it. */
@@ -119,37 +191,37 @@ export function verifyAuditLog(filePath: string): {
   if (!fs.existsSync(filePath)) {
     return { valid: true, totalEntries: 0 };
   }
-  const lines = fs
-    .readFileSync(filePath, "utf8")
-    .split("\n")
-    .map((l) => l.trim())
-    .filter(Boolean);
-
   let expectedPrev = GENESIS_HASH;
-  for (let i = 0; i < lines.length; i++) {
-    let entry: AuditEntry;
+  let count = 0;
+  let error: string | undefined;
+  const check = (line: string): void => {
+    if (error) return;
+    const at = count + 1;
+    let entry: AuditEntry | null;
     try {
-      entry = JSON.parse(lines[i]) as AuditEntry;
+      entry = JSON.parse(line) as AuditEntry | null;
     } catch {
-      return { valid: false, totalEntries: i, error: `Corrupted JSON at line ${i + 1}` };
+      error = `Corrupted JSON at line ${at}`;
+      return;
     }
-    if (entry.prevHash !== expectedPrev) {
-      return {
-        valid: false,
-        totalEntries: i,
-        error: `Hash chain broken at seq=${entry.seq} (line ${i + 1})`,
-      };
+    if (entry?.prevHash !== expectedPrev) {
+      error = `Hash chain broken at seq=${entry?.seq} (line ${at})`;
+      return;
     }
     const { hash, ...rest } = entry;
-    const recomputed = computeEntryHash(rest);
-    if (recomputed !== hash) {
-      return {
-        valid: false,
-        totalEntries: i,
-        error: `Tampered entry detected at seq=${entry.seq} (line ${i + 1})`,
-      };
+    if (computeEntryHash(rest) !== hash) {
+      error = `Tampered entry detected at seq=${entry.seq} (line ${at})`;
+      return;
     }
     expectedPrev = hash;
-  }
-  return { valid: true, totalEntries: lines.length };
+    count++;
+  };
+  const end = readLines(filePath, 0, check);
+  // Text after the last newline: an entry that was cut off, or a final newline someone removed.
+  const rest = Buffer.alloc(fs.statSync(filePath).size - end);
+  const fd = fs.openSync(filePath, "r");
+  fs.readSync(fd, rest, 0, rest.length, end);
+  fs.closeSync(fd);
+  if (rest.toString("utf8").trim()) check(rest.toString("utf8"));
+  return error ? { valid: false, totalEntries: count, error } : { valid: true, totalEntries: count };
 }

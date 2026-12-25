@@ -18,7 +18,8 @@ export interface PlannedServer {
   name: string;
   /** Set for servers that Claude Code keeps per project. */
   project?: string;
-  state: "protect" | "already" | "remote" | "unprotect";
+  /** `update`: runs an older copy that an earlier `setup` made. */
+  state: "protect" | "update" | "already" | "remote" | "unprotect";
 }
 
 export interface FilePlan {
@@ -131,7 +132,13 @@ export function planSetup(targets: SetupTarget[], installed: Installed, undo = f
           changed = true;
           say("unprotect");
         } else if (split) {
-          say("already");
+          const old = split.launcher.find((w) => isOlderCopy(w, installed, home));
+          if (old) {
+            if (entry.command === old) entry.command = installed.cli;
+            else entry.args = entry.args!.with(entry.args!.indexOf(old), installed.cli);
+            changed = true;
+          }
+          say(old ? "update" : "already");
         } else if (!entry.command) {
           say("remote");
         } else {
@@ -146,6 +153,13 @@ export function planSetup(targets: SetupTarget[], installed: Installed, undo = f
     }
     return { target, servers: planned, before, after: changed ? stringifyLike(before, root) : before };
   });
+}
+
+/** Each version has its own folder, so after an upgrade the apps would go on starting the old one. */
+function isOlderCopy(word: string, installed: Installed, home: string): boolean {
+  const runtime = path.join(home, "runtime");
+  const versionOf = (file: string) => path.relative(runtime, file).split(path.sep)[0];
+  return word.startsWith(runtime + path.sep) && versionOf(word).localeCompare(versionOf(installed.cli), "en", { numeric: true }) < 0;
 }
 
 /** Saves a copy of the file, then swaps in the new version. Returns where the copy is. */

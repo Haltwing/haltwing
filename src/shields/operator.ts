@@ -126,6 +126,7 @@ export class OperatorGate {
   public clears(clearance: Partial<Clearance> | null, killedAt: number): boolean {
     if (typeof clearance?.clearedAt !== "string") return false;
     const at = Date.parse(clearance.clearedAt);
-    return at + CLEARANCE_GRACE_MS >= killedAt && this.verify(resetMessage(clearance.clearedAt), clearance.signature);
+    // A kill dated in the future means the clock was set back since. Without this it could never be lifted.
+    return at + CLEARANCE_GRACE_MS >= Math.min(killedAt, Date.now()) && this.verify(resetMessage(clearance.clearedAt), clearance.signature);
   }
 }

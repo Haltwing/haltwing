@@ -68,13 +68,62 @@ export const DEFAULT_CONFIG: HaltwingConfig = {
   ],
 };
 
-export function loadConfig(configPath?: string): HaltwingConfig {
+const POLICY_ACTIONS = ["allow", "deny", "require_approval"];
+const RULE_SEVERITIES = ["low", "medium", "high", "critical"];
+
+/**
+ * Finds settings that would quietly switch a protection off. A cap of "ten" compares false with
+ * every number, so it never trips, and a rule with the action "block" isn't any known action.
+ */
+function configProblems(config: HaltwingConfig): string[] {
+  const problems: string[] = [];
+  const need = (ok: boolean, message: string) => void (ok || problems.push(message));
+  const isText = (v: unknown): v is string => typeof v === "string" && v !== "";
+  for (const key of ["workspace", "agentId", "lockfilePath", "auditLogPath", "killSwitchFile", "operatorFile"] as const) {
+    need(isText(config[key]), `${key} must be text`);
+  }
+  need(Number.isInteger(config.airlockPort) && config.airlockPort >= 0 && config.airlockPort < 65536, "airlockPort must be a port number");
+  const { approvalTimeoutMs } = config;
+  // Node turns a longer timer into an instant one.
+  need(Number.isFinite(approvalTimeoutMs) && approvalTimeoutMs > 0 && approvalTimeoutMs < 2 ** 31, "approvalTimeoutMs must be a number of milliseconds, at most 24 days");
+  for (const [key, value] of Object.entries(config.circuitBreaker)) {
+    if (key in DEFAULT_CONFIG.circuitBreaker) need(typeof value === "number" && value >= 0, `circuitBreaker.${key} must be a number`);
+    else problems.push(`circuitBreaker.${key} isn't a setting`);
+  }
+  if (!Array.isArray(config.rules)) return [...problems, "rules must be a list"];
+  config.rules.forEach((rule, i) => {
+    const name = `rules[${i}]${isText(rule?.id) ? ` (${rule.id})` : ""}`;
+    if (typeof rule !== "object" || rule === null) return void problems.push(`${name} must be an object`);
+    need(isText(rule.id), `${name} needs an id`);
+    need(POLICY_ACTIONS.includes(rule.action), `${name}: action must be one of ${POLICY_ACTIONS.join(", ")}`);
+    need(RULE_SEVERITIES.includes(rule.severity), `${name}: severity must be one of ${RULE_SEVERITIES.join(", ")}`);
+    need(isText(rule.toolPattern), `${name} needs a toolPattern`);
+    for (const key of ["toolPattern", "argPattern"] as const) {
+      try {
+        new RegExp(rule[key] ?? "");
+      } catch {
+        problems.push(`${name}: ${key} isn't a valid regular expression`);
+      }
+    }
+  });
+  return problems;
+}
+
+/** Throws if the file can't be trusted to mean what its author wanted. */
+export function loadConfig(configPath?: string, { validate = true } = {}): HaltwingConfig {
   const candidate = configPath ?? path.resolve(process.cwd(), "haltwing.config.json");
   if (!fs.existsSync(candidate)) {
+    if (configPath !== undefined) throw new Error(`Config file not found: ${candidate}`);
     return structuredClone(DEFAULT_CONFIG);
   }
-  const raw = JSON.parse(fs.readFileSync(candidate, "utf8")) as Partial<HaltwingConfig>;
-  return {
+  let raw: Partial<HaltwingConfig>;
+  try {
+    raw = JSON.parse(fs.readFileSync(candidate, "utf8").replace(/^\uFEFF/, "")) as Partial<HaltwingConfig>;
+  } catch (err) {
+    throw new Error(`${candidate} can't be read: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) throw new Error(`${candidate} must hold a JSON object`);
+  const config = {
     ...structuredClone(DEFAULT_CONFIG),
     ...raw,
     circuitBreaker: {
@@ -83,4 +132,14 @@ export function loadConfig(configPath?: string): HaltwingConfig {
     },
     rules: raw.rules ?? structuredClone(DEFAULT_CONFIG.rules),
   };
+  if (!validate) return config;
+  if (Array.isArray(config.rules)) {
+    // Only shown to people, so a rule without them still works.
+    config.rules = config.rules.map((rule) => rule && { ...rule, severity: rule.severity ?? "high", description: rule.description ?? "" });
+  }
+  const problems = configProblems(config);
+  if (problems.length > 0) throw new Error(`${candidate} has ${problems.length === 1 ? "a problem" : "problems"}:\n  ${problems.join("\n  ")}`);
+  const unknown = Object.keys(raw).filter((key) => !(key in DEFAULT_CONFIG) && !key.startsWith("$"));
+  if (unknown.length > 0) process.stderr.write(`[haltwing] ${candidate}: unknown settings, ignored: ${unknown.join(", ")}\n`);
+  return config;
 }

@@ -1,5 +1,6 @@
 import http from "node:http";
 import type { JsonRpcRequest, JsonRpcResponse } from "../types.js";
+import { duplicateKey, lookalikeKey } from "../util/json.js";
 
 const LOCAL_ORIGIN = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i;
 const LOCAL_HOST = /^(localhost|127\.0\.0\.1)(:\d+)?$/i;
@@ -13,6 +14,61 @@ export function isAllowedOrigin(req: http.IncomingMessage): boolean {
 /** False for DNS rebinding, where a website's own hostname is pointed at 127.0.0.1. */
 export function isLocalHost(req: http.IncomingMessage): boolean {
   return LOCAL_HOST.test(req.headers.host ?? "");
+}
+
+const MAX_REQUEST_BYTES = 64 * 1024 * 1024;
+
+/**
+ * Reads a request to forward. Null if there is nobody left to answer, or it was too large and
+ * has been refused.
+ */
+export async function readRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<Buffer | null> {
+  const tooLarge = () => {
+    res.setHeader("Connection", "close");
+    sendJson(res, 413, { error: "HALTWING BLOCKED: The request is too large" });
+    return null;
+  };
+  if (Number(req.headers["content-length"]) > MAX_REQUEST_BYTES) return tooLarge();
+  const chunks: Buffer[] = [];
+  let size = 0;
+  try {
+    for await (const chunk of req as AsyncIterable<Buffer>) {
+      size += chunk.length;
+      if (size > MAX_REQUEST_BYTES) return tooLarge();
+      chunks.push(chunk);
+    }
+  } catch {
+    return null; // The client hung up halfway.
+  }
+  return Buffer.concat(chunks);
+}
+
+/** Runs an async handler. An unexpected error refuses this one request and never stops the proxy. */
+export function safely(handler: (req: http.IncomingMessage, res: http.ServerResponse) => Promise<void>): http.RequestListener {
+  return (req, res) => {
+    handler(req, res).catch((err: unknown) => {
+      if (res.destroyed) return;
+      const message = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`[haltwing] Request refused: ${message}\n`);
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
+      sendJson(res, 503, { error: { type: "haltwing_refused", message: `HALTWING BLOCKED: This request could not be checked safely (${message})` } });
+    });
+  };
+}
+
+/** Listens on exactly `port`, because the client is configured with it. */
+export async function listenOnPort(server: http.Server, port: number): Promise<number> {
+  try {
+    await listenOnce(server, port);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EADDRINUSE") throw err;
+    throw new Error(`Port ${port} is already in use. Stop what is using it, or choose another one with --port`);
+  }
+  const addr = server.address();
+  return typeof addr === "object" && addr ? addr.port : port;
 }
 
 export function sendJson(res: http.ServerResponse, status: number, body: unknown): void {
@@ -112,5 +168,14 @@ export function parseClientMessage(raw: string): { message: JsonRpcRequest } | {
   }
   if (Array.isArray(parsed)) return refuse(-32600, "Batched messages are not supported. Send them one at a time.");
   if (typeof parsed !== "object" || parsed === null) return refuse(-32600, "Message is not a JSON-RPC object");
-  return { message: parsed as JsonRpcRequest };
+  const message = parsed as JsonRpcRequest;
+  if (message.method !== undefined && typeof message.method !== "string") return refuse(-32600, "The method must be text");
+  // From here on the original text is forwarded, so it must mean the same to every parser.
+  const { params } = message;
+  const unclear =
+    duplicateKey(raw) ??
+    lookalikeKey(message, ["jsonrpc", "id", "method", "params"]) ??
+    (typeof params === "object" && params !== null ? lookalikeKey(params, ["name", "arguments"]) : undefined);
+  if (unclear !== undefined) return refuse(-32600, `Message has an ambiguous key: ${JSON.stringify(unclear)}`);
+  return { message };
 }
