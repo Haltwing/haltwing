@@ -13,7 +13,7 @@ import { proxiesWithOtherPasscode, registeredProxies, registerRunning, stillOthe
 import { atLeast, githubAnnotation, redactReport, SEVERITIES } from "./shields/scan-output.js";
 import { discoverLocalMcpConfigs, discoverRepoMcpConfigs, scanMcpConfigFile, type FindingSeverity, type ScanReport } from "./shields/scanner.js";
 import { SchemaPinShield } from "./shields/schema-pin.js";
-import { applyPlan, install, installedAt, packageVersion, planSetup, readPinHistory, setupTargets, startProblem, type FilePlan } from "./setup.js";
+import { install, installedAt, packageVersion, isLocalAddress, planSetup, readPinHistory, remoteHelp, serversToChange, setupTargets, startProblem, updateFile, type FilePlan, type PlannedServer } from "./setup.js";
 import { ask, isInteractive } from "./util/prompt.js";
 import type { HaltwingConfig } from "./types.js";
 
@@ -191,9 +191,10 @@ function describePlan(plan: FilePlan): void {
   };
   for (const s of plan.servers) {
     const where = s.project ? `  (${s.project})` : "";
-    const why = s.state === "remote" ? "  remote server, run it through `haltwing mcp-http`" : "";
+    const here = s.url !== undefined && isLocalAddress(s.url);
+    const why = s.state !== "remote" ? "" : here ? "  runs at an address on this computer. Haltwing may be behind it or not" : "  remote server";
     const now = s.renamed ? `  gets a name of its own: ${s.renamed.to}` : s.id ? `  as ${s.id}` : "";
-    console.log(`  ${label[s.state]}${s.name}${where}${why}${now}`);
+    console.log(`  ${here ? "not checked  " : label[s.state]}${s.name}${where}${why}${now}`);
   }
 }
 
@@ -207,7 +208,9 @@ async function runSetup(args: string[]): Promise<void> {
     console.log("No Claude Desktop, Claude Code or Cursor config found.");
     return;
   }
-  const plans = planSetup(targets, installedAt(), undo, haltwingHome(), undo ? undefined : readPinHistory(installedAt().config));
+  const history = undo ? undefined : readPinHistory(installedAt().config);
+  const planAll = () => planSetup(targets, installedAt(), undo, haltwingHome(), history);
+  const plans = planAll();
   plans.forEach(describePlan);
   const unread = plans.filter((p) => p.error);
   /** The last thing said, so that a file that was left out isn't missed. */
@@ -218,6 +221,11 @@ async function runSetup(args: string[]): Promise<void> {
     for (const { target, error } of unread) console.error(`  ${target.file}\n    ${error}`);
     console.error("It must be plain JSON in UTF-8, without comments or a comma after the last item. Correct it, then run setup again.");
   };
+  const sayRemote = () => {
+    const help = undo ? "" : remoteHelp(plans, installedAt().config);
+    if (!help) return;
+    console.log(`\n${help}${fs.existsSync(installedAt().config) ? "" : "\n\nRun setup first. It writes the settings file that these commands use."}`);
+  };
   const renamed = plans.flatMap((p) => p.servers).filter((s) => s.renamed);
   if (renamed.length > 0) {
     console.log(
@@ -227,54 +235,94 @@ async function runSetup(args: string[]): Promise<void> {
     );
   }
   const changes = plans.filter((p) => p.after !== p.before);
-  const changing = changes.flatMap((p) => p.servers).filter((s) => ["protect", "update", "unprotect"].includes(s.state));
+  const changing = changes.flatMap(serversToChange);
   const count = changing.length;
   // The servers would refuse to start with a mistake in here, so say it while nothing has changed yet.
   if (!undo && fs.existsSync(installedAt().config)) loadConfig(installedAt().config);
   if (args.includes("--dry-run")) {
     console.log(`\nDry run: nothing was changed. ${count} ${count === 1 ? "server" : "servers"} would be.`);
+    sayRemote();
     return sayUnread();
   }
 
-  if (count > 0 && !args.includes("--yes")) {
-    if (!isInteractive()) throw new Error("Nothing was changed. Add --yes to go ahead without being asked.");
-    const question = `\n${undo ? "Restore" : changing.every((s) => s.state === "update") ? "Update" : "Protect"} ${count} ${count === 1 ? "server" : "servers"}? [Y/n] `;
-    if (!/^(y|yes)?$/i.test((await ask(question)).trim())) {
+  const agree = async (servers: PlannedServer[]) => {
+    if (args.includes("--yes")) return true;
+    const verb = undo ? "Restore" : servers.every((s) => s.state === "update") ? "Update" : "Protect";
+    return /^(y|yes)?$/i.test((await ask(`\n${verb} ${counted(servers.length, "server", "servers")}? [Y/n] `)).trim());
+  };
+  if (count > 0) {
+    if (!args.includes("--yes") && !isInteractive()) throw new Error("Nothing was changed. Add --yes to go ahead without being asked.");
+    if (!(await agree(changing))) {
       console.log("Nothing was changed.");
       return;
     }
   }
 
+  const copied = new Set<string>();
+  /** Before the new names are used, or a server would be pinned again without being compared. */
+  const copyPins = (all: FilePlan[]) => {
+    const pins = all.flatMap((p) => p.pins).filter((pin) => !copied.has(JSON.stringify(pin)));
+    if (undo || pins.length === 0) return;
+    new SchemaPinShield(loadConfig(installedAt().config).lockfilePath).copyPins(pins);
+    for (const pin of pins) copied.add(JSON.stringify(pin));
+  };
   if (!undo) {
     const problem = startProblem(install());
     if (problem) throw new Error(`Haltwing can't start here, so your servers wouldn't either. No app's settings were changed.\n  ${problem}`);
-    // Before the new names are used, or a server would be pinned again without being compared.
-    new SchemaPinShield(loadConfig(installedAt().config).lockfilePath).copyPins(plans.flatMap((p) => p.pins));
+    copyPins(plans);
   }
-  let failed = false;
+  const updated: FilePlan[] = [];
+  const failed = new Map<string, string>();
   for (const plan of changes) {
-    try {
-      console.log(`\nUpdated ${plan.target.file}\n  copy of the old one: ${applyPlan(plan)}`);
-    } catch (err) {
-      failed = true;
-      console.error(err instanceof Error ? err.message : String(err));
+    const { file } = plan.target;
+    const { backup, problem } = await updateFile(plan, {
+      replan: planAll,
+      beforeWrite: (latest) => copyPins([latest]),
+      confirm: async (latest) => {
+        console.log(`\n${file} changed in the meantime, and its servers are not the ones listed above any more:`);
+        describePlan(latest);
+        return agree(serversToChange(latest));
+      },
+    });
+    if (problem) failed.set(file, problem);
+    else if (!backup) console.log(`\n${file}\n  nothing left to change`);
+    else {
+      updated.push(plan);
+      console.log(`\nUpdated ${file}\n  copy of the old one: ${backup}`);
     }
   }
+  let passcodeProblem: unknown;
   if (!undo) {
     const { operatorFile } = loadConfig(installedAt().config);
     if (!new OperatorGate(operatorFile).record()) {
       if (isInteractive()) {
         console.log("\nChoose the passcode you will approve calls with. Don't give it to an agent.");
-        await setPasscode(operatorFile);
+        // Said at the end, or it would hide which files were changed and which weren't.
+        await setPasscode(operatorFile).catch((err: unknown) => void (passcodeProblem = err));
       } else {
         console.log("\nStill to do, by you and not your agent: run `haltwing passcode` in a terminal. Until then held calls can only be denied.");
       }
     }
   }
-  if (count > 0) console.log("\nRestart the apps above to finish." + (undo ? "" : " Approve calls at http://127.0.0.1:8788. To take it all out: haltwing setup --undo"));
-  else if (unread.length === 0) console.log("\nNothing needed changing.");
-  if (failed) process.exitCode = 1;
+  // An app that read its file before the change may write its old servers back.
+  for (const plan of planAll()) {
+    if (!updated.some((p) => p.target.file === plan.target.file) || plan.after === plan.before) continue;
+    failed.set(plan.target.file, `It was updated, but then something else, probably ${plan.target.client}, changed it again: ${serversToChange(plan).map((s) => s.name).join(", ")}.`);
+  }
+  const finished = updated.filter((p) => !failed.has(p.target.file));
+  if (finished.length > 0) {
+    const apps = failed.size > 0 ? finished.map((p) => p.target.client).join(" and ") : "the apps above";
+    console.log(`\nRestart ${apps} to finish.` + (undo ? "" : " Approve calls at http://127.0.0.1:8788. To take it all out: haltwing setup --undo"));
+  } else if (unread.length === 0 && failed.size === 0) console.log("\nNothing needed changing.");
+  sayRemote();
+  if (failed.size > 0) {
+    process.exitCode = 1;
+    console.error(`\n${undo ? "Haltwing was NOT taken out of" : "NOT updated"}:`);
+    for (const [file, problem] of failed) console.error(`  ${file}\n    ${problem}`);
+    console.error("Quit the app that uses it, then run setup again.");
+  }
   sayUnread();
+  if (passcodeProblem) throw new Error(`\nThe passcode wasn't set: ${passcodeProblem instanceof Error ? passcodeProblem.message : String(passcodeProblem)} Run: npx haltwing passcode`);
 }
 
 function runScan(args: string[]): void {

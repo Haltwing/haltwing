@@ -255,8 +255,10 @@ export async function startLlmHttpProxy(options: {
       check.release?.();
       return;
     }
+    circuit.countOutcome(check.allowed);
     if (!check.allowed) {
-      const { code, reason, stats, roomLater, retryAfterSeconds } = check;
+      const { code, reason, roomLater, retryAfterSeconds } = check;
+      const stats = circuit.getStats();
       audit.tryLog("LLM_REQUEST_BLOCKED", "BLOCK", { path, model, code, reason, stats });
       const message = `HALTWING BLOCKED: ${reason}${stats.killed ? `. ${RESET_HINT}` : ""}`;
       // Clients try again by themselves after a 429 or 503, and give up after a 402.

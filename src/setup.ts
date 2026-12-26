@@ -2,8 +2,10 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { haltwingHome } from "./shields/operator.js";
+import { redactSecrets } from "./shields/scan-output.js";
 import { splitWrapped, type McpServerEntry } from "./shields/scanner.js";
 import { SchemaPinShield, type PinCopy } from "./shields/schema-pin.js";
 import { readLines } from "./audit/logger.js";
@@ -28,6 +30,10 @@ export interface PlannedServer {
   id?: string;
   /** Set if it gets a new name, because it shared the old one, and so its pinned tools, with another server. */
   renamed?: { from: string; to: string };
+  /** Of a remote server. Can hold a key, so only `remoteHelp` may print it. */
+  url?: string;
+  /** Uses the older protocol, which `mcp-http` can't sit in front of. */
+  sse?: boolean;
 }
 
 export interface FilePlan {
@@ -149,11 +155,14 @@ export function install(home = haltwingHome()): Installed {
 const VERSION_FOLDER = /^(v?\d+\.\d+\.\d+[\w.-]*)$/;
 
 /** Starts the copy the way an app will, from another folder and without the PATH of a terminal. Returns what went wrong, or null. */
-export function startProblem({ launcher, cli }: Installed): string | null {
+export function startProblem({ launcher, cli }: Installed, timeoutMs = 30_000): string | null {
   const res = spawnSync(launcher, [cli, "--version"], {
-    encoding: "utf8", timeout: 30_000, cwd: "/", env: { HOME: os.homedir(), PATH: "/usr/bin:/bin:/usr/sbin:/sbin" },
+    encoding: "utf8", timeout: timeoutMs, cwd: "/", env: { HOME: os.homedir(), PATH: "/usr/bin:/bin:/usr/sbin:/sbin" },
   });
   if (res.status === 0 && res.stdout.trim() === packageVersion()) return null;
+  if ((res.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT") {
+    return `It took longer than ${Math.round(timeoutMs / 1000)} seconds to start. The computer may be busy. Run setup again.`;
+  }
   return (res.error?.message ?? res.stderr.trim()) || `it ended with exit code ${res.status}`;
 }
 
@@ -344,7 +353,10 @@ export function planSetup(targets: SetupTarget[], installed: Installed, undo = f
           changed ||= update;
           say(update ? "update" : "already", renamed && { renamed });
         } else if (!entry.command) {
-          say("remote");
+          const url = (entry as { url?: unknown }).url;
+          const type = (entry as { type?: unknown }).type;
+          if (typeof url === "string") say("remote", { url, ...((type === "sse" || /\/sse\/?([?#]|$)/.test(url)) && { sse: true }) });
+          else say("remote");
         } else {
           const inner = [entry.command, ...(entry.args ?? []).map(String)];
           entry.command = installed.launcher;
@@ -354,8 +366,43 @@ export function planSetup(targets: SetupTarget[], installed: Installed, undo = f
         }
       }
     }
-    return { target, servers: planned, before, after: changed ? stringifyLike(before, root) : before, pins: copies };
+    const after = !changed ? before : ((undo && originalText(root, target, home)) || stringifyLike(before, root));
+    return { target, servers: planned, before, after, pins: copies };
   });
+}
+
+/**
+ * The text of the file from before `setup`, if undoing leads back to exactly that content. A backup keeps the layout,
+ * and what the entries don't say any more, such as that there were no `args`. Null if something else changed since.
+ */
+function originalText(undone: Json, { agentId }: SetupTarget, home: string): string | null {
+  const contentOf = (root: Json) => {
+    const copy = structuredClone(root);
+    for (const { servers } of serverGroups(copy)) {
+      for (const value of Object.values(servers)) {
+        const entry = value as McpServerEntry;
+        if (!isObject(value) || !entry.command) continue;
+        // In a fixed place, because an entry that had none gets them at the end.
+        const args = (entry.args ?? []).map(String);
+        delete entry.args;
+        entry.args = args;
+      }
+    }
+    return JSON.stringify(copy);
+  };
+  const wanted = contentOf(undone);
+  const backups = path.join(home, "backups");
+  try {
+    for (const dir of fs.readdirSync(backups).sort().reverse()) {
+      const file = path.join(backups, dir, `${agentId}.json`);
+      if (!fs.existsSync(file)) continue;
+      const text = fs.readFileSync(file, "utf8");
+      if (contentOf(JSON.parse(text || "{}") as Json) === wanted) return text;
+    }
+  } catch {
+    // No backups, or one that can't be read. The servers are restored all the same.
+  }
+  return null;
 }
 
 /** Each version has its own folder, so after an upgrade the apps would go on starting the old one. */
@@ -365,13 +412,17 @@ function isOlderCopy(word: string, installed: Installed, home: string): boolean 
   return word.startsWith(runtime + path.sep) && versionOf(word).localeCompare(versionOf(installed.cli), "en", { numeric: true }) < 0;
 }
 
+/** The app wrote to its file after it was read. */
+class FileChanged extends Error {}
+
 /** Saves a copy of the file, then swaps in the new version. Returns where the copy is. */
 export function applyPlan(plan: FilePlan, home = haltwingHome(), now = new Date()): string {
   // Dotfile managers link these files to elsewhere, and the link has to survive.
   const file = fs.realpathSync(plan.target.file);
-  if (fs.readFileSync(file, "utf8") !== plan.before) {
-    throw new Error(`${plan.target.file} changed while setup was running. Nothing was written to it. Run setup again.`);
-  }
+  const checkUnchanged = () => {
+    if (fs.readFileSync(file, "utf8") !== plan.before) throw new FileChanged(`${plan.target.file} changed while setup was running. Nothing was written to it.`);
+  };
+  checkUnchanged();
   const { mode } = fs.statSync(file);
   const dir = path.join(home, "backups", now.toISOString().replace(/[:.]/g, "-"));
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -380,12 +431,130 @@ export function applyPlan(plan: FilePlan, home = haltwingHome(), now = new Date(
   const tmp = `${file}.haltwing-${process.pid}`;
   try {
     fs.writeFileSync(tmp, plan.after, { mode: mode & 0o777 });
+    // Once more, as late as possible: an open app can write at any moment, and what it wrote must stay.
+    checkUnchanged();
     fs.renameSync(tmp, file);
   } catch (err) {
     fs.rmSync(tmp, { force: true });
     throw err;
   }
   return backup;
+}
+
+export const serversToChange = (plan: FilePlan) => plan.servers.filter((s) => ["protect", "update", "unprotect"].includes(s.state));
+
+/** Whether an address is on this computer. Haltwing itself may be behind it, and that can't be told from here. */
+export function isLocalAddress(url: string): boolean {
+  try {
+    return /^(localhost|127\.0\.0\.1|\[::1\])$/.test(new URL(url).hostname);
+  } catch {
+    return false;
+  }
+}
+
+/** Stands in the printed command for whatever could be a key. */
+const HIDDEN = "HIDDEN";
+
+/** An address without anything that could be a key: only plain words and small numbers are shown as they are. */
+function withoutKeys(raw: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (!/^https?:$/.test(url.protocol)) return null;
+  const plain = (text: string) => /^([a-z]{1,12}|v?\d{1,3})([-_.]([a-z]{1,12}|v?\d{1,3})){0,2}$/.test(text);
+  const host = url.host.split(".").map((part) => (redactSecrets(part) === part && !/^(?=.*\d)(?=.*[a-z]).{24,}$/.test(part) ? part : HIDDEN)).join(".");
+  const parts = url.pathname.split("/").map((part) => (part === "" || plain(part) ? part : HIDDEN));
+  // A name without a value can be the key itself.
+  const query = [...url.searchParams].map(([name, value]) => (!plain(name) || value === "" ? HIDDEN : `${name}=${/^(true|false)$/.test(value) ? value : HIDDEN}`));
+  const login = url.username || url.password ? `${HIDDEN}@` : "";
+  return `${url.protocol}//${login}${host}${parts.join("/")}${query.length > 0 ? `?${query.join("&")}` : ""}`;
+}
+
+/** Says which remote servers aren't covered, and how to cover each one. Empty if there are none. */
+export function remoteHelp(plans: FilePlan[], config: string): string {
+  const servers = plans.flatMap((p) => p.servers.filter((s) => s.state === "remote" && s.url !== undefined && !isLocalAddress(s.url)).map((s) => ({ ...s, target: p.target })));
+  if (servers.length === 0) return "";
+  const quote = (text: string) => `'${text.replace(/'/g, "'\\''")}'`;
+  // The same server in two apps needs only one command.
+  const groups = new Map<string, typeof servers>();
+  for (const s of servers) groups.set(JSON.stringify([s.name, s.url]), [...(groups.get(JSON.stringify([s.name, s.url])) ?? []), s]);
+  // Tools are pinned by name, so it can't have the name of a server that runs here.
+  const taken = new Set(plans.flatMap((p) => p.servers).filter((s) => s.state !== "remote").flatMap((s) => [s.name, s.id, s.renamed?.to]));
+  // Out of the way of the dashboards, which take the ports from 8788 on.
+  let port = 8800;
+  const blocks = [...groups.values()].map((group) => {
+    const { name, url, sse } = group[0];
+    const word = name.replace(/[^\w.@-]+/g, "-").replace(/^-+/, "") || "remote";
+    const title = `  ${word}  (${[...new Set(group.map((s) => s.target.client))].join(", ")})`;
+    if (sse) return `${title}\n    It uses the older SSE protocol, which Haltwing can't cover. Ask its maker for a "Streamable HTTP" address.`;
+    const shown = withoutKeys(url!);
+    if (shown === null) return `${title}\n    Its address can't be read: ${group[0].target.file}`;
+    let id = word;
+    for (let i = 1; taken.has(id); i++) id = `${word}-remote${i > 1 ? `-${i}` : ""}`;
+    taken.add(id);
+    const lines = [title, `    npx haltwing mcp-http --name ${id} --port ${port} --config ${quote(config)} --upstream ${quote(shown)}`];
+    if (shown.includes(HIDDEN)) lines.push(`    Replace ${HIDDEN} with what the address has there in ${group[0].target.file}. It could be a key, so it isn't shown.`);
+    lines.push(`    New url in the app: http://127.0.0.1:${port++}`);
+    return lines.join("\n");
+  });
+  const one = groups.size === 1;
+  return `NOT covered: ${one ? "1 remote server" : `${groups.size} remote servers`}. ${one ? "It runs" : "They run"} somewhere else, so setup can't put Haltwing in front, and calls to ${one ? "it" : "them"} are not checked.
+To cover one, run its command in a terminal and leave it running. Then change its url in the app, and leave the rest of its entry as it is.
+
+${blocks.join("\n\n")}`;
+}
+
+/** What someone who was shown this plan said yes to. */
+const agreementOn = (plan: FilePlan) =>
+  JSON.stringify(serversToChange(plan).map(({ name, project, state, id, renamed }) => [name, project, state, id, renamed?.to]).sort());
+
+const MAX_TRIES = 5;
+
+/**
+ * Changes one file. An app that is open, above all Claude Code, writes to its file all the time, so the
+ * file is read and planned again right before. If the servers to change are no longer the ones that were agreed to,
+ * `confirm` decides. Without a `backup` in the answer, the file wasn't changed.
+ */
+export async function updateFile(
+  agreed: FilePlan,
+  { replan, confirm, beforeWrite, home, waitMs = 200 }: {
+    replan: () => FilePlan[];
+    confirm: (plan: FilePlan) => Promise<boolean>;
+    beforeWrite?: (plan: FilePlan) => void;
+    home?: string;
+    waitMs?: number;
+  },
+): Promise<{ backup?: string; problem?: string }> {
+  let agreement = agreementOn(agreed);
+  let problem = "";
+  let asked = 0;
+  for (let tries = 0; tries < MAX_TRIES; tries++) {
+    if (tries > 0) await sleep(waitMs * tries);
+    const plan = replan().find((p) => p.target.file === agreed.target.file)!;
+    if (plan.error) {
+      problem = `It can't be read any more: ${plan.error}`;
+      continue;
+    }
+    if (plan.after === plan.before) return {};
+    if (agreementOn(plan) !== agreement) {
+      if (++asked > MAX_TRIES) return { problem: "Its servers keep changing." };
+      if (!(await confirm(plan))) return { problem: "Its servers changed, and you said no to the new list." };
+      agreement = agreementOn(plan);
+      tries = -1;
+      continue;
+    }
+    try {
+      beforeWrite?.(plan);
+      return { backup: applyPlan(plan, home) };
+    } catch (err) {
+      if (!(err instanceof FileChanged)) return { problem: err instanceof Error ? err.message : String(err) };
+      problem = `${agreed.target.client} kept writing to it.`;
+    }
+  }
+  return { problem };
 }
 
 const isObject = (v: unknown): v is Json => typeof v === "object" && v !== null && !Array.isArray(v);

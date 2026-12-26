@@ -10,6 +10,8 @@ export interface PolicyEvaluation {
   wholeCall: string;
   /** Which parts of the call the rules matched, one line each, with secrets hidden. Empty if none did. */
   matches: string[];
+  /** Every rule that holds or refuses the call, the deciding one first. */
+  rules: PolicyRule[];
 }
 
 /** How many matches a person gets to read. The rest are counted. */
@@ -49,7 +51,7 @@ export const showHidden = (text: string) =>
 export const cutText = (text: string, max: number) =>
   text.length > max ? `${text.slice(0, max)}\n...[cut, ${text.length - max} more characters]` : text;
 
-const hideSecrets = (text: string) =>
+export const hideSecrets = (text: string) =>
   SECRET_PATTERNS.reduce(
     (out, regex) =>
       out.replace(regex, (match: string, p1?: string) =>
@@ -104,17 +106,20 @@ export class PolicyShield {
     const strings = stringsIn(args);
     const texts = [serializedArgs, ...strings, strings.join("\n")];
 
+    const names = [toolName, splitWords(toolName)];
     const matching = this.compiled.filter(
-      ({ toolRegex, argRegex }) => toolRegex.test(toolName) && (!argRegex || texts.some((text) => argRegex.test(text))),
+      ({ toolRegex, argRegex }) => names.some((name) => toolRegex.test(name)) && (!argRegex || texts.some((text) => argRegex.test(text))),
     );
     // The strictest one decides. Between equals it's the most severe, then the first.
-    const [winner] = matching.toSorted(
+    const sorted = matching.toSorted(
       ({ rule: a }, { rule: b }) =>
         ACTION_PRIORITY[b.action] - ACTION_PRIORITY[a.action] || SEVERITY_PRIORITY[b.severity] - SEVERITY_PRIORITY[a.severity],
     );
+    const [winner] = sorted;
     const action = winner?.rule.action ?? "allow";
+    const rules = sorted.map((m) => m.rule).filter((rule) => rule.action !== "allow");
     const matches = action === "allow" ? [] : this.describe(matching.filter((m) => m.rule.action !== "allow"), toolName, args);
-    return { action, matchedRule: winner?.rule, redactedArgs: cutText(wholeCall, MAX_ARGS), wholeCall, matches };
+    return { action, matchedRule: winner?.rule, redactedArgs: cutText(wholeCall, MAX_ARGS), wholeCall, matches, rules };
   }
 
   /** Reads the whole call, so that what a rule caught can't hide in the part that is cut from the arguments. */
@@ -141,7 +146,7 @@ export class PolicyShield {
         .map((reading) => {
           const places = findPlaces(reading.safe, argRegex);
           // A placeholder can look like a name and so match by itself. That says nothing about what it replaced.
-          const plain = places.filter((p) => !p.text.includes("redacted")).length;
+          const plain = places.filter((p) => !p.placeholder).length;
           return { places, hidden: Math.max(0, countMatches(reading.texts, argRegex) - plain) };
         })
         .sort((a, b) => b.places.length - a.places.length);
@@ -172,6 +177,9 @@ export class PolicyShield {
   }
 }
 
+/** Puts a `_` between the words of `deleteUser` and `deleteDBCluster`, because patterns can't tell capitals apart. */
+export const splitWords = (name: string) => name.replace(/([a-z0-9])([A-Z])/g, "$1_$2").replace(/([A-Z])([A-Z][a-z])/g, "$1_$2");
+
 /** White space becomes one space, because a line break or 400 spaces can push the rest out of sight. */
 const oneLine = (text: string, max: number) => {
   const flat = showHidden(text.replace(/\s+/g, " "));
@@ -187,10 +195,11 @@ function countMatches(texts: string[], regex: RegExp): number {
 }
 
 /** Every match, in a form that is the same however the text was put together, and how to show it with its surroundings. */
-function findPlaces(texts: string[], regex: RegExp): Array<{ text: string; show: () => string }> {
+function findPlaces(texts: string[], regex: RegExp): Array<{ text: string; placeholder: boolean; show: () => string }> {
   return texts.flatMap((text) =>
     [...everyMatch(text, regex)].map((match) => ({
       text: match[0].slice(0, 500).replace(/\W+/g, " ").trim().toLowerCase(),
+      placeholder: match[0].includes("[REDACTED"),
       show: () => {
         const end = match.index + match[0].length;
         const [before, after] = [text.slice(Math.max(0, match.index - 4000), match.index), text.slice(end, end + 4000)].map((part) =>

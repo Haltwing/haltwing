@@ -18,7 +18,8 @@ You are one of the agents it controls. The user decides what gets approved, so:
 1. Look first. This only reads: `npx -y haltwing setup --dry-run`
 2. Show the user which servers would be protected in Claude Desktop, Claude Code and Cursor, and which are not covered. Ask if you should go ahead.
 3. After a yes: `npx -y haltwing setup --yes`. It keeps a copy of every file it edits in `~/.haltwing/backups`.
-4. Tell the user two things are left for them: run `npx haltwing passcode` in a terminal, and restart the apps that were changed. Until there is a passcode, held calls can only be denied.
+4. If it ends with `NOT updated`, tell the user which file that was and that they need to quit the app and run it again.
+5. Tell the user two things are left for them: run `npx haltwing passcode` in a terminal, and restart the apps that were changed. Until there is a passcode, held calls can only be denied.
 
 For any other app, or a config that is shared through git, put this in front of the server's own command:
 
@@ -40,9 +41,11 @@ The error text says why. Don't retry the same call and don't look for another wa
 | Error starts with | What to do |
 | --- | --- |
 | `HALTWING DENIED` | A rule forbids this outright. Tell the user which rule, it is named in brackets. |
-| `HALTWING AIRLOCK` | The user said no, or nobody answered in time. Tell them what you wanted to do and why. They approve at http://127.0.0.1:8788, and you may ask again once they say they are there. |
+| `HALTWING AIRLOCK DENIED` | The user looked at the call and said no. Nothing was sent. Don't do the same thing with another tool or command. Tell them what you wanted to do and why, and ask what to do instead. |
+| `HALTWING AIRLOCK TIMED_OUT` | Nobody answered in time, and nothing was sent. Tell the user what you wanted to do and why. They approve at http://127.0.0.1:8788, where the card says what the call would do. You may ask again once they say they are there. |
+| `HALTWING AIRLOCK KILLED` | The user said no and stopped every agent. Stop, and say so. |
 | `HALTWING BLOCKED` or `HALTWING ANTI-RUG-PULL LOCK` | The server changed its tools. Stop using it. The user compares the change and decides whether to unpin it. |
 | `HALTWING BLOCKED: The same call ... was repeated too often` | Only that call is refused, for about a minute. Do something else, and don't retry it. |
-| `HALTWING CIRCUIT OPEN` | A person, a spending cap or an error storm stopped everything. Stop, and say so. Only the user can reset it, with `npx haltwing reset`. If a cap is still used up, `reset` says which setting to raise. |
+| `HALTWING CIRCUIT OPEN` | A person or a used-up spending cap stopped everything. Stop, and say so. Only the user can reset it, with `npx haltwing reset`. If a cap is still used up, `reset` says which setting to raise. |
 
 To stop every agent at once, for example when something looks wrong: `npx -y haltwing kill "<reason>"`. Anyone may stop. Only the user may restart.

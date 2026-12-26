@@ -107,6 +107,7 @@ async function open(t: TestContext, ui: AirlockServerHandle) {
       await refresh();
     },
     text: (id: string) => ids.get(id)!.textContent,
+    cardClass: () => pending.children.find((c): c is Element => c !== ids.get("no-pending"))!.className,
     pointerOver: (over: boolean) => (over ? pending.onpointerenter!() : pending.onpointerleave!()),
     where: (label: string, nth?: number) => find(label, nth).getBoundingClientRect(),
     enabled: (label: string, nth?: number) => !find(label, nth).disabled,
@@ -169,7 +170,7 @@ test("item 1: a card that times out or goes away doesn't put another one under t
   const [first, second] = x.proxy.airlock.listPending();
   x.proxy.airlock.decide(first.id, "denied", "someone else");
   await page.refresh();
-  page.wait(5000);
+  page.wait(13_000);
   await page.refresh();
   await page.press(spot);
   assert.equal(x.ran(), 0, "the first card is still there, and is over");
@@ -293,4 +294,40 @@ test("retest 3: a card that is cut has a button for the whole call, and checks w
   await forged.press(forged.where("SHOW WHOLE"));
   assert.ok(!forged.text("pending").includes("SELECT 1"));
   assert.match(forged.text("note"), /doesn't belong to this card/);
+});
+
+test("the card explains the call, and says large and long enough that it was stopped", async (t) => {
+  const x = await start(t);
+  const page = await open(t, x.ui);
+  await x.hold();
+  await page.refresh();
+  page.wait(1000);
+  const seen = () => page.text("pending");
+  for (const text of ["LOOKS DANGEROUS", 'Deletes the whole "t1" table and every row in it.', "Can you undo it?No. Only a backup", "First call like this", "Approve only ifyou asked for this table", '"sql": "DROP TABLE t1;"']) {
+    assert.ok(seen().includes(text), text);
+  }
+  const stopped = "DROP TABLE t1 never reached s. Nothing was changed by this call.";
+  assert.ok(!seen().includes(stopped), "not before it is true");
+  await page.press(page.where("DENY"));
+  await page.refresh();
+  assert.ok(seen().includes(`STOPPED${stopped}`));
+  assert.match(page.cardClass(), / stopped$/);
+  page.wait(10_000);
+  await page.refresh();
+  assert.ok(seen().includes(stopped), "still there after 10 seconds");
+  page.wait(3000);
+  await page.refresh();
+  assert.ok(!seen().includes(stopped));
+});
+
+test("a card without help, or with help that makes no sense, looks like it did before", async (t) => {
+  const x = await start(t);
+  for (const [i, help] of [undefined, { verdict: "SAFE", does: "Nothing" }, { verdict: "CHECK FIRST", does: 5, recent: [] }].entries()) {
+    await x.hold();
+    x.proxy.airlock.listPending()[i].help = help as never;
+  }
+  const page = await open(t, x.ui);
+  assert.equal(page.cardClass(), "approval-card");
+  assert.doesNotMatch(page.text("pending"), /SAFE|Nothing|Can you undo it/);
+  assert.match(page.text("pending"), /DROP TABLE t1;.*DROP TABLE t2;.*DROP TABLE t3;/s);
 });

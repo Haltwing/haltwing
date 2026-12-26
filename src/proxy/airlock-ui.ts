@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import type { AuditLogger } from "../audit/logger.js";
-import type { ApprovalAirlock } from "../shields/approval.js";
+import { forSlack, type ApprovalAirlock } from "../shields/approval.js";
 import { usedUpCap, type CircuitBreakerShield } from "../shields/circuit-breaker.js";
 import { killByPerson, killProblem } from "../shields/kill.js";
 import { scanMcpJsonPayload } from "../shields/scanner.js";
@@ -72,7 +72,28 @@ const DASHBOARD_HTML = `<!doctype html>
     background: #170d0f; border: 1px solid rgba(239,68,68,0.6); padding: 16px;
     border-radius: 4px; margin-bottom: 12px;
   }
+  .approval-card.check { background: #15110a; border-color: rgba(245,158,11,0.55); }
+  .approval-card.routine { background: #0b1310; border-color: rgba(16,185,129,0.5); }
   .approval-card.done { background: var(--panel); border-color: var(--border); color: var(--muted); }
+  .approval-card.stopped { background: #170d0f; border-color: var(--red); }
+  /* Both are in the same place, so the card keeps its height when one takes over from the other. */
+  .top { display: grid; }
+  .top > * { grid-area: 1 / 1; min-width: 0; }
+  .end { display: none; align-self: center; overflow-wrap: anywhere; }
+  .stopped .end { display: block; }
+  .stopped .help { visibility: hidden; }
+  .end b { display: block; color: var(--red); font-size: 56px; line-height: 1; font-weight: 800; letter-spacing: 0.04em; }
+  .end p { color: var(--text); font-size: 17px; font-weight: 600; margin: 16px 0 0; }
+  .help { padding-bottom: 14px; margin-bottom: 14px; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+  .verdict { white-space: nowrap; font-size: 15px; font-weight: 800; letter-spacing: 0.08em; padding: 4px 10px; border-radius: 3px; background: var(--red); color: #fff; }
+  .check .verdict { background: var(--amber); color: #1a1000; }
+  .routine .verdict { background: var(--green); color: #04130d; }
+  .does { font-size: 20px; line-height: 1.4; font-weight: 700; margin: 14px 0 0; }
+  .name { background: rgba(255,255,255,0.1); border-radius: 3px; padding: 0 4px; }
+  .more { color: var(--amber); font-weight: 700; margin: 6px 0 0; }
+  .facts { display: grid; grid-template-columns: 170px 1fr; gap: 8px 16px; margin: 16px 0 0; }
+  .facts dt { color: var(--muted); }
+  .facts dd { margin: 0; }
   .approval-card.done pre { color: var(--muted); }
   .result { align-self: center; font-weight: 700; }
   .muted { color: var(--muted); }
@@ -107,6 +128,18 @@ const DASHBOARD_HTML = `<!doctype html>
   .dec-ALLOW { color: var(--green); font-weight: 700; }
   .dec-BLOCK { color: var(--red); font-weight: 700; }
   .dec-HOLD { color: var(--amber); font-weight: 700; }
+  @media (max-width: 640px) {
+    .wrap { padding: 16px; }
+    header, header .actions { flex-wrap: wrap; gap: 10px; }
+    .grid { grid-template-columns: 1fr 1fr; }
+    .val { font-size: 16px; }
+    .help .approval-head { flex-wrap: wrap; gap: 6px; }
+    .facts { grid-template-columns: 1fr; gap: 0; }
+    .facts dd { margin-bottom: 10px; }
+    .does { font-size: 17px; }
+    .end b { font-size: 44px; }
+    .log-row { grid-template-columns: 1fr auto; gap: 2px 10px; }
+  }
 </style>
 </head>
 <body>
@@ -160,6 +193,8 @@ const DASHBOARD_HTML = `<!doctype html>
 // The kill switch is different: stopping everything a second too early or twice does no harm.
 const STILL_MS = 800;
 const KEEP_DONE_MS = 3000;
+// Long enough to read that it was stopped.
+const KEEP_STOPPED_MS = 12000;
 const KEEP_DONE_MAX_MS = 30000;
 
 let operator = null;
@@ -312,7 +347,7 @@ async function decide(card, decision) {
       body.signature = await sign('haltwing-approve-v1\\n' + JSON.stringify([a.id, a.agentId, a.serverId, a.toolName, a.redactedArgs]));
     }
     const settled = await post('/api/approvals/' + encodeURIComponent(a.id) + '/decide', body, 'Nothing was decided.');
-    if (settled) finish(card, settled.status);
+    if (settled) finish(card, settled);
   } finally {
     card.busy = false;
     change(() => renderCard(card));
@@ -382,8 +417,35 @@ function put(node, key, value) {
 
 const RESULTS = { approved: 'APPROVED', denied: 'DENIED', killed: 'KILLED', timed_out: 'TIMED OUT, SO IT WAS REFUSED' };
 
+const LOOKS = { 'LOOKS DANGEROUS': 'danger', 'CHECK FIRST': 'check', 'LOOKS ROUTINE': 'routine' };
+
+/** What the proxy worked out about a call, or null if it doesn't say. Another proxy may run another version. */
+function helpOf(a) {
+  const h = a.help;
+  if (!h || !LOOKS[h.verdict] || !Array.isArray(h.recent)) return null;
+  return ['does', 'undo', 'approveIf', 'asked'].every(key => typeof h[key] === 'string') ? h : null;
+}
+
+/** Text in double quotes is a name from the call, so it looks different from Haltwing's own words. */
+function withNames(text) {
+  return text.split('"').map((part, i) => i % 2 ? el('span', 'name', '"' + part + '"') : el('span', '', part));
+}
+
+function helpNode(h, id) {
+  const fact = (label, ...value) => [el('dt', '', label), el('dd', '', '', ...value)];
+  const recent = h.recent.filter(c => c && c.tool).map(c => el('div', 'muted', c.tool + ', ' + c.when + ', ' + c.went));
+  return el('div', 'help', '',
+    el('div', 'approval-head', '', el('span', 'verdict', h.verdict), el('span', 'muted', id)),
+    el('p', 'does', '', ...withNames(h.does)),
+    ...(h.more ? [el('p', 'more', h.more)] : []),
+    el('dl', 'facts', '',
+      ...fact('Can you undo it?', el('b', '', h.undo)),
+      ...fact('Just before this', el('div', '', h.asked), ...recent),
+      ...fact('Approve only if', el('b', '', h.approveIf))));
+}
+
 function addCard(a) {
-  const card = { approval: a, busy: false, result: '', doneAt: 0 };
+  const card = { approval: a, busy: false, result: '', stopped: '', doneAt: 0 };
   const button = (label, className, decision) => {
     const node = el('button', 'btn ' + className, label);
     node.onclick = () => decide(card, decision);
@@ -398,11 +460,17 @@ function addCard(a) {
   card.text = el('pre', '', a.redactedArgs);
   card.outcome = el('span', 'result', '');
   const severity = String(a.severity);
-  card.node = el('div', 'approval-card', '',
+  const help = helpOf(a);
+  card.look = 'approval-card' + (help ? ' ' + LOOKS[help.verdict] : '');
+  card.sentence = el('p', '', '');
+  card.node = el('div', card.look, '',
+    el('div', 'top', '',
+      ...(help ? [helpNode(help, a.id)] : []),
+      el('div', 'end', '', el('b', '', 'STOPPED'), card.sentence)),
     el('div', 'approval-head', '',
       el('div', '', '',
-        el('span', 'sev-' + severity, '[' + severity.toUpperCase() + ']'), ' Agent ', el('b', '', a.agentId), ' → tool ', el('b', '', a.toolName)),
-      el('div', 'muted', a.id)),
+        el('span', 'sev-' + severity, '[' + severity.toUpperCase() + ']'), ' Agent ', el('b', '', a.agentId), ' → tool ', el('b', '', a.toolName), ' on ', el('b', '', a.serverId)),
+      ...(help ? [] : [el('div', 'muted', a.id)])),
     el('div', 'muted', a.ruleDescription),
     card.text,
     el('div', 'actions', '', card.approve, card.deny, card.kill, card.more, card.outcome));
@@ -411,14 +479,17 @@ function addCard(a) {
   $('pending').append(card.node);
 }
 
-function finish(card, status) {
-  card.result = RESULTS[status] || 'NO LONGER WAITING';
+/** Only says that a call was stopped if the proxy that held it says so. */
+function finish(card, settled) {
+  card.result = RESULTS[settled?.status] || 'NO LONGER WAITING';
+  card.stopped = typeof settled?.stopped === 'string' ? shown(settled.stopped) : '';
   card.doneAt = performance.now();
 }
 
 function renderCard(card) {
   const over = card.busy || Boolean(card.result);
-  put(card.node, 'className', card.result ? 'approval-card done' : 'approval-card');
+  put(card.node, 'className', card.look + (card.result ? ' done' : '') + (card.stopped ? ' stopped' : ''));
+  put(card.sentence, 'textContent', card.stopped);
   put(card.outcome, 'textContent', card.result || (silent.includes(card.approval.serverId) ? "ITS PROXY ISN'T ANSWERING" : ''));
   put(card.approve, 'disabled', over || !signKey || !stats || stats.killed);
   put(card.deny, 'disabled', over);
@@ -435,12 +506,12 @@ function renderCards(pending, history) {
   }
   const now = performance.now();
   for (const [id, card] of cards) {
-    const status = history.find(a => a.id === id)?.status;
+    const settled = history.find(a => a.id === id);
     // A proxy that hangs still holds its calls, so nothing is known to be over yet.
-    const unknown = !status && silent.includes(card.approval.serverId);
-    if (!waiting.has(id) && !card.result && !card.busy && !unknown) finish(card, status);
+    const unknown = !settled && silent.includes(card.approval.serverId);
+    if (!waiting.has(id) && !card.result && !card.busy && !unknown) finish(card, settled);
     const age = card.result ? now - card.doneAt : 0;
-    if (!waiting.has(id) && card.result && age > (pointerOnCards ? KEEP_DONE_MAX_MS : KEEP_DONE_MS)) {
+    if (!waiting.has(id) && card.result && age > (pointerOnCards ? KEEP_DONE_MAX_MS : card.stopped ? KEEP_STOPPED_MS : KEEP_DONE_MS)) {
       card.node.remove();
       cards.delete(id);
       for (const button of [card.approve, card.deny, card.kill, card.more]) movedAt.delete(button);
@@ -868,9 +939,10 @@ export async function startAirlockServer(options: {
           }
           if (action === "approved") refuseIfLate(req);
           if (airlock.decideFromChat(approvalId, action, actor) === "applied") {
+            const stopped = airlock.stoppedText(approvalId);
             sendJson(res, 200, {
               replace_original: true,
-              text: `HALTWING AIRLOCK: *${action.toUpperCase()}* by ${actor} (\`${approvalId}\`)`,
+              text: `HALTWING AIRLOCK: *${action.toUpperCase()}* by ${actor} (\`${approvalId}\`)${stopped ? `\n*STOPPED.* ${forSlack(stopped, 300)}` : ""}`,
             });
           } else {
             // Keep the card and its buttons: after a reset the call may still be waiting.

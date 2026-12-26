@@ -10,17 +10,26 @@ const BLANK = r`(?:\s+(?!\s)|/\*(?:[^*]|\*(?!/)){0,500}\*/|--[^\n]{0,500}\n)`;
 const GAP = r`${BLANK}{1,20}`;
 // Nobody needs more comments than that in one place, so they count as an attempt to hide what follows.
 const TOO_MANY = r`${BLANK}{21}`;
-const STATEMENT_END = r`(${BLANK}{0,20}(;|$)|${TOO_MANY})`;
+// The same goes for one that is longer than BLANK reads. A long line after "--" can also be plain English, so OTHER_SQL has that one.
+const TOO_LONG = r`${BLANK}{0,20}/\*(?:[^*]|\*(?!/)){501}`;
+const HIDES = r`(${TOO_MANY}|${TOO_LONG})`;
+const STATEMENT_END = r`(${BLANK}{0,20}(;|$)|${HIDES})`;
 const NAME = r`[\w."\x60\[\]]{1,200}`;
-const DESTRUCTIVE_SQL = r`(\b(DROP${GAP}(TABLE|DATABASE|SCHEMA)|(TRUNCATE|ALTER)${GAP}TABLE|DELETE${GAP}FROM${GAP}${NAME}${STATEMENT_END}|(DROP|TRUNCATE|ALTER|DELETE|DELETE${GAP}FROM)${TOO_MANY})|"sql"\s*:\s*"\s*TRUNCATE${GAP}${NAME})`;
+// A condition that is always true is none.
+const ALWAYS = r`${GAP}WHERE${GAP}(1\s{0,9}=\s{0,9}1|TRUE)`;
+const DESTRUCTIVE_SQL = r`(\b(DROP${GAP}(TABLE|DATABASE|SCHEMA)|(TRUNCATE|ALTER)${GAP}TABLE|DELETE${GAP}FROM${GAP}${NAME}(${ALWAYS})?${STATEMENT_END}|(DROP|TRUNCATE|ALTER|DELETE${GAP}FROM)${HIDES}|DELETE${TOO_MANY})|"sql"\s*:\s*"\s*TRUNCATE${GAP}${NAME})`;
 // Without the word TABLE it could be plain English, so this one is only for tools that run SQL, and for a whole statement.
 const SQL_TOOL = r`^(?!.*(search|docs)).*(sql|quer|exec|migrat|db|database|statement)`;
 const TABLES = r`(ONLY${GAP})?${NAME}(\s*\*)?(\s*,\s*(ONLY${GAP})?${NAME}(\s*\*)?){0,50}`;
-const TRUNCATE = r`(^|;|\*/|\n)[^\S\n]*TRUNCATE(${TOO_MANY}|${GAP}${TABLES}(${GAP}(RESTART|CONTINUE)${GAP}IDENTITY)?(${GAP}(CASCADE|RESTRICT))?${STATEMENT_END})`;
+const TRUNCATE = r`(^|;|\*/|\n)[^\S\n]*TRUNCATE(${HIDES}|${GAP}${TABLES}(${GAP}(RESTART|CONTINUE)${GAP}IDENTITY)?(${GAP}(CASCADE|RESTRICT))?${STATEMENT_END})`;
+const OTHER_SQL = r`(^|[;\n"']|\*/)[^\S\n]*(DROP${GAP}(MATERIALIZED${GAP})?(VIEW|USER|ROLE)${GAP}[\w"'\x60\[]|(DROP|TRUNCATE|ALTER|DELETE(${GAP}FROM)?)${BLANK}{0,20}--[^\n]{501})`;
 const FLAGS = r`(-\S{0,100}\s+){0,20}`;
 // The home folder itself, or everything in it. A folder in it is fine.
 const HOME = r`(~|\$HOME(?!\w)|\$\{HOME\})["'\\]{0,3}(/["'\\]{0,3}[.*]{0,3})?["'\\]{0,3}(?=[\s;&|)]|$)`;
 const SHELL_WIPE = r`(\bg?rm\s+(?=${FLAGS}-([a-z]{0,20}r|-recursive))(?=${FLAGS}-([a-z]{0,20}f|-force))${FLAGS}["'\\]{0,3}(/|${HOME})|mkfs\.|dd\s+if=|:\(\)\{\s*:\|:\&\s*\};:)`;
+// Without -f it asks or stops at the first problem, and "~//" is a typo rather than an attack. So these wait for a person.
+const EVERYTHING = r`["'\\]{0,3}(~|\$HOME(?!\w)|\$\{HOME\}|(?=/))["'\\]{0,3}(/["'\\]{0,3}){0,5}[.*]{0,3}["'\\]{0,3}(?=[\s;&|)]|$)`;
+const WIDE_DELETE = r`(\bg?rm\s+(?=${FLAGS}-([a-z]{0,20}r|-recursive))${FLAGS}${EVERYTHING}|\bfind\s+${EVERYTHING}\s+(-(xdev|mount|depth|(type|mindepth|maxdepth)\s+\w{1,9})\s+){0,5}-delete(?![\w-]))`;
 // `.env`, `.env.local` and so on, but not `.env.example`.
 const ENV_FILE = r`\.env(?![a-z0-9])(?!([._-]{1,3}[a-z0-9]{1,30}){0,3}[._-]{1,3}(example|sample|template|dist)(?![a-z0-9_-]))`;
 // `process.env` in code isn't a file. The names in MAYBE_CODE can be either, so a person decides.
@@ -28,9 +37,37 @@ const IN_CODE = r`(^|[^/\\\w])(process\??|import\.meta|deno|bun)`;
 const MAYBE_CODE = r`(^|[^/\\\w])(process\??|import\.meta|deno|bun|ctx|context|this|self|globalthis|window|[ce])`;
 const READS_FIELD = r`\??\.(?!(local|prod|production|dev|development|stag|stage|staging|test|bak|backup|old|orig|save|copy|enc)(?![a-z]))[a-z_$]|\??\.?\[`;
 // Any file in .ssh is a key, except the ones that are known not to be.
-const SSH_KEY = r`\.ssh["']?[/\\]{1,4}(?!(config|known_hosts|known_hosts\.old|[\w.*-]{0,100}\.pub)(?![\w./\\-]))[\w*?{[]|\.ssh(?![\w.-])[^\n]{0,200}\bid_(rsa|dsa|ecdsa|ed25519)(_sk)?(?![\w-]|\.pub)`;
+const NOT_A_KEY = r`(config|known_hosts|known_hosts\.old|[\w.*-]{0,100}\.pub)(?![\w./\\-])`;
+// `ssh -i <key>` logs in with a key, and `ssh-keygen -f <key>` makes one. Neither shows it to the agent, so a person may allow it.
+const NAMED_AFTER_FLAG = r`(?<![\w.-])(ssh|scp|sftp|ssh-keygen|ssh-copy-id)\s([^\n;|&]{0,200}\s)?-[a-z]{0,5}[if]\s{0,5}["'\\]{0,3}[^\s"';|&<>]{0,200}\.ssh`;
+const KEY_IN_IT = r`(["']?[/\\]{1,4}(?!${NOT_A_KEY})[\w*?{[]|(?![\w.-])[^\n]{0,200}\bid_(rsa|dsa|ecdsa|ed25519)(_sk)?(?![\w-]|\.pub))`;
+// These two are opposites, so whatever isn't refused for its flag is held.
+const SSH_KEY = r`\.ssh(?<!${NAMED_AFTER_FLAG})${KEY_IN_IT}`;
+const SSH_KEY_NAMED = r`\.ssh(?<=${NAMED_AFTER_FLAG})${KEY_IN_IT}`;
+// As the thing that is copied. As the place to copy to it is fine.
+const SSH_FOLDER_COPIED = r`\b(cp|scp|rsync|mv|ditto)\s+${FLAGS}["'\\]{0,3}[^\s;|&"']{0,200}\.ssh["'/\\]{0,5}\s+[^\s;&|#]`;
 const SECRET_FILE = r`(${SSH_KEY}|\.aws/credentials|^(\S*|([a-z]:|~|\.{1,2}|file://)?[/\\][^\n]*)(?<!${MAYBE_CODE})${ENV_FILE}[\w./\\-]{0,100}\s{0,10}$|"(cmd|command|commands|script|args|argv|shell|exec|run|bash)"\s*:\s*(\[[^\]]{0,1000})?"([^"\\]|\\.){0,10000}(?<!${MAYBE_CODE})${ENV_FILE})`;
 const ENV_MENTION = r`((?<![\w?])${ENV_FILE}|[/\\][\w.-]{0,100}${ENV_FILE}|(?<!${IN_CODE})${ENV_FILE}(?!${READS_FIELD}))`;
+
+/** Between two words of a tool's name. `deleteUser` is read as `delete_User` too. */
+const SEP = "[^a-z0-9]+";
+const DELETES = "(?:delete|remove|destroy|drop|purge|terminate|deactivate|suspend|wipe|erase|truncate)";
+/** What is hard to get back. Only the last word counts, so a table's row or a key result isn't a table or a key. */
+const VITAL =
+  "(?:users?|accounts?|app(?:lication)?s?|projects?|org(?:ani[sz]ation)?s?|teams?|workspaces?|tenants?|databases?|dbs?|buckets?|clusters?|servers?|services?|" +
+  "deployments?|environments?|namespaces?|volumes?|vms?|virtual[^a-z0-9]?machines?|repositor(?:y|ies)|repos?|domains?|customers?|subscriptions?|" +
+  "secrets?|credentials?|polic(?:y|ies)|backups?|(?:policy|firewall|security)[^a-z0-9]rules?|dns[^a-z0-9](?:record|zone)s?|hosted[^a-z0-9]zones?|" +
+  "(?<!(?:tab|layer|avatar|shape|control)[^a-z0-9])groups?|(?<!(?:list|card|channel)[^a-z0-9])members?|(?<!(?:pivot|html|markdown)[^a-z0-9])tables?|" +
+  "(?<!(?:hot|cache|item|object|array|sort|translation)[^a-z0-9])keys?|(?<!(?:row|column|line|item|array|list|tab|page)[^a-z0-9])ind(?:ex|exes|ices)|" +
+  "(?<!component[^a-z0-9])instances?|(?<!aria[^a-z0-9])roles?|collections?)";
+/** Up to four words in between, but none after which something else is named: a comment from a project, a line by index. */
+const WORDS = `(?:(?!(?:from|in|on|at|by|to|of|for|as|with|using|via|and|or)[^a-z0-9])[a-z0-9]+${SEP}){0,4}`;
+const NAME_END = `(?=[^a-z0-9]*$|${SEP}(?:by|for|in|with|using|via|and|or|permanently|force|now|async|sync|bulk|batch|tool|v?[0-9]+)(?![a-z0-9]))`;
+const VITAL_DELETE =
+  `(?<![a-z0-9])(?:(?:${DELETES}${SEP}${WORDS}${VITAL}|cancel${SEP}${WORDS}subscriptions?)${NAME_END}|` +
+  // Taking a user off a card is ordinary, and out of a group isn't.
+  `(?!remove)${DELETES}${SEP}${WORDS}${VITAL}${SEP}from(?![a-z0-9])|remove${SEP}${WORDS}${VITAL}${SEP}from${SEP}${WORDS}${VITAL}${NAME_END}|` +
+  `${VITAL}${SEP}${DELETES}${NAME_END})`;
 
 export const DEFAULT_CONFIG: HaltwingConfig = {
   workspace: "default",
@@ -72,11 +109,27 @@ export const DEFAULT_CONFIG: HaltwingConfig = {
       severity: "critical",
     },
     {
+      id: "approve-sql-other",
+      action: "require_approval",
+      description: "Hold DROP VIEW, DROP USER, DROP ROLE and statements hidden behind a long comment, in tools that run SQL",
+      toolPattern: SQL_TOOL,
+      argPattern: OTHER_SQL,
+      severity: "critical",
+    },
+    {
       id: "block-shell-wipe",
       action: "deny",
       description: "Hard-block destructive shell wipe commands",
       toolPattern: ".*",
       argPattern: SHELL_WIPE,
+      severity: "critical",
+    },
+    {
+      id: "approve-wide-delete",
+      action: "require_approval",
+      description: "Hold commands that delete everything on the disk or in the home folder",
+      toolPattern: ".*",
+      argPattern: WIDE_DELETE,
       severity: "critical",
     },
     {
@@ -88,12 +141,27 @@ export const DEFAULT_CONFIG: HaltwingConfig = {
       severity: "critical",
     },
     {
+      id: "approve-ssh-key-use",
+      action: "require_approval",
+      description: "Hold commands that log in with or make a private SSH key, or copy the .ssh folder",
+      toolPattern: ".*",
+      argPattern: `(${SSH_KEY_NAMED}|${SSH_FOLDER_COPIED})`,
+      severity: "high",
+    },
+    {
       id: "approve-env-mention",
       action: "require_approval",
       description: "Require human approval when text mentions a .env file, in case it is a way to read it",
       toolPattern: ".*",
       argPattern: ENV_MENTION,
       severity: "medium",
+    },
+    {
+      id: "approve-destructive-tool",
+      action: "require_approval",
+      description: "Hold tools whose name says they delete or switch off something important, such as a user, project or database",
+      toolPattern: VITAL_DELETE,
+      severity: "high",
     },
     {
       id: "approve-money-movement",

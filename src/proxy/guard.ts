@@ -1,9 +1,11 @@
 import { AuditLogger } from "../audit/logger.js";
 import { ApprovalAirlock } from "../shields/approval.js";
 import { CircuitBreakerShield, RESET_HINT } from "../shields/circuit-breaker.js";
+import { explainCall, type DecisionHelp } from "../shields/explain.js";
 import { killByPerson } from "../shields/kill.js";
 import { OperatorGate } from "../shields/operator.js";
 import { heldText, PolicyShield, type PolicyEvaluation } from "../shields/policy.js";
+import { RecentCalls, type RecentCall } from "../shields/recent.js";
 import { userKillFile } from "../shields/running.js";
 import { SchemaPinShield, type ListPage } from "../shields/schema-pin.js";
 import {
@@ -13,6 +15,8 @@ import {
   type JsonRpcRequest,
   type JsonRpcResponse,
   type McpToolDefinition,
+  type PendingApproval,
+  type PolicyRule,
 } from "../types.js";
 
 const INTERNAL_ERROR = -32603;
@@ -61,6 +65,7 @@ export class Guard {
   private frozen = "";
   /** Set while the tools could not be checked, and cleared by the next list that can be. */
   private unchecked = "";
+  private readonly recent = new RecentCalls();
 
   constructor(
     private readonly serverId: string,
@@ -105,6 +110,12 @@ export class Guard {
 
   /** Decides on a `tools/call`, holding it for approval if a rule says so. */
   public async admit(msg: JsonRpcRequest, signal?: AbortSignal): Promise<Verdict> {
+    const verdict = await this.decide(msg, signal);
+    this.circuit.countOutcome(verdict.allowed);
+    return verdict;
+  }
+
+  private async decide(msg: JsonRpcRequest, signal?: AbortSignal): Promise<Verdict> {
     try {
       return await this.check(msg, signal);
     } catch (err) {
@@ -116,7 +127,7 @@ export class Guard {
   }
 
   private async check(msg: JsonRpcRequest, signal?: AbortSignal): Promise<Verdict> {
-    const { serverId, config, audit } = this;
+    const { serverId, audit } = this;
     const id = msg.id ?? null;
     const toolName = msg.params?.name;
     if (typeof toolName !== "string") return refuse(400, id, -32602, "HALTWING BLOCKED: The tool call has no tool name");
@@ -130,6 +141,15 @@ export class Guard {
       return refuse(403, id, HALTWING_ERROR_CODES.SCHEMA_DRIFT, `HALTWING BLOCKED: Tool "${toolName}" is not pinned in haltwing.lock.json`);
     }
 
+    // Only pinned tools get here, so an agent can't fill the list with names of its own.
+    const call = this.recent.add(toolName);
+    const verdict = await this.checkPinned(id, toolName, toolArgs, call, signal);
+    call.went = verdict.allowed ? "let through" : "refused";
+    return verdict;
+  }
+
+  private async checkPinned(id: JsonRpcId, toolName: string, toolArgs: unknown, call: RecentCall, signal?: AbortSignal): Promise<Verdict> {
+    const { serverId, audit } = this;
     const circuit = this.circuit.checkBeforeCall(`mcp:${serverId}:${toolName}`, toolArgs);
     if (!circuit.allowed) {
       audit.tryLog("CIRCUIT_TRIPPED", "BLOCK", { serverId, toolName, code: circuit.code, reason: circuit.reason });
@@ -145,7 +165,7 @@ export class Guard {
     const evaluation = this.policy.evaluate(toolName, toolArgs);
     const { action, matchedRule: rule, redactedArgs, matches } = evaluation;
     if (action === "require_approval" && rule) {
-      const refusal = await this.hold(id, toolName, evaluation, rule, signal);
+      const refusal = await this.hold(id, toolName, evaluation, rule, this.explain(toolName, toolArgs, evaluation, rule, call), signal);
       if (refusal) return refusal;
     } else if (action !== "allow") {
       audit.tryLog("TOOL_DENIED", "BLOCK", { serverId, toolName, ruleId: rule?.id, severity: rule?.severity, matched: matches, redactedArgs });
@@ -158,11 +178,22 @@ export class Guard {
     return { allowed: true };
   }
 
+  /** Only there to help a person decide. If it fails, the call is held all the same, and shown without it. */
+  private explain(toolName: string, args: unknown, { rules }: PolicyEvaluation, rule: PolicyRule, call: RecentCall): DecisionHelp | undefined {
+    try {
+      return explainCall({ toolName, args, rules, ...this.recent.hold(call, rule.id) });
+    } catch (err) {
+      this.log(`Could not explain a held call: ${reasonOf(err)}`);
+      return undefined;
+    }
+  }
+
   private async hold(
     id: JsonRpcId,
     toolName: string,
     evaluation: PolicyEvaluation,
-    rule: HaltwingConfig["rules"][number],
+    rule: PolicyRule,
+    help: DecisionHelp | undefined,
     signal?: AbortSignal,
   ): Promise<Verdict | null> {
     const { serverId, config } = this;
@@ -179,6 +210,7 @@ export class Guard {
       ruleId: rule.id,
       ruleDescription: rule.description,
       severity: rule.severity,
+      help,
       signal,
     });
     if (signal?.aborted) return { allowed: false, status: 499 };
@@ -187,7 +219,7 @@ export class Guard {
         decision === "killed" ? HALTWING_ERROR_CODES.KILLSWITCH_ACTIVE
         : decision === "timed_out" ? HALTWING_ERROR_CODES.APPROVAL_TIMEOUT
         : HALTWING_ERROR_CODES.APPROVAL_DENIED;
-      return refuse(403, id, code, `HALTWING AIRLOCK ${decision.toUpperCase()}: Tool "${toolName}" was not approved (${approval.id})`, {
+      return refuse(403, id, code, `HALTWING AIRLOCK ${decision.toUpperCase()}: Tool "${toolName}" was not approved (${approval.id}). ${tellAgent(approval)}`, {
         approvalId: approval.id,
         decision,
       });
@@ -270,6 +302,15 @@ export class Guard {
     this.unchecked = "";
     return msg;
   }
+}
+
+/** The agent reads this. Without it, some take a refusal for an error and look for a way around it. */
+function tellAgent({ status, decidedBy }: PendingApproval): string {
+  const next = "Nothing was sent to the server. Do not try to do the same thing in another way or with another tool. Tell the user, and ask what to do instead.";
+  if (decidedBy?.startsWith("system:proxy")) return `Haltwing was stopped before anyone answered. ${next}`;
+  if (status === "timed_out") return `Nobody answered in time, so it was refused. ${next}`;
+  if (status === "killed") return `A person said no and pressed the kill switch. ${next}`;
+  return `A person looked at this call and said no. ${next}`;
 }
 
 function refuse(status: number, id: JsonRpcId, code: number, message: string, data?: unknown): Verdict {

@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.3.0
+
+A held call now tells you what it would do, so you can decide. This release also fixes what people ran into first in 0.2.1: `setup` stopping while Claude Code is open, and wrong totals in the dashboard.
+
+### How to upgrade
+
+- **If you ran `haltwing setup`:** run `npx haltwing@latest setup`, then restart your AI apps.
+- **Otherwise:** use `haltwing@0.3.0` where you start it, and restart it.
+- **If your config has its own `rules`:** they stay as they are. To get the new ones, take `rules` out of the file, or copy them from `haltwing.config.example.json`.
+
+Your config, passcode, pinned tools and audit log carry over.
+
+### New
+
+- **Every held call comes with help to decide.** Above the call, the card says how dangerous it looks (**LOOKS DANGEROUS**, **CHECK FIRST** or **LOOKS ROUTINE**), what it would do and to what, if you can undo it, what the agent did just before, and when to approve it. For example: *Deletes the whole "users" table and every row in it. No. Only a backup brings it back.* The raw call is still there, and approving still needs your passcode.
+  - The help is worked out on your computer with fixed rules. No AI and no network are involved. If a call does several things, the card names the worst one and says that there is more. If Haltwing can't tell, it says so.
+  - It is a help, not a promise: Haltwing sees the call, not what the server does with it.
+  - Slack and Telegram show a short version.
+- **A refused call says STOPPED, large, and what never happened:** *DROP TABLE users never reached prod-postgres. Nothing was changed by this call.* It stays for 12 seconds. You also see it when nobody answered in time and after KILL AGENT, but only if the call really wasn't sent.
+- **The agent is told that a person said no,** that nothing was sent, and not to try the same thing in another way. Before, it only read that the call was not approved.
+- `/api/state` has two new fields for held calls: `help`, and `stopped` after a refusal. Nothing else in it changed.
+
+### Fixed
+
+- **`setup` works while Claude Code or another app is open.** These apps write to their settings file all the time, and `setup` used to stop when that happened. Now it reads the file again right before it writes, and keeps what the app wrote. If the servers in it are no longer the ones you said yes to, it asks again. If a file can't be updated, `setup` names it at the end and exits with 1, instead of telling you to restart that app.
+- **The dashboard's totals count each call once, by how it ended.** Before, a call that was held counted as allowed, even if you denied it. Calls that were denied, timed out, refused by a rule, frozen or killed now count as blocked.
+- **A browser agent can look at its page as often as it needs to.** A repeated call, such as `browser_snapshot`, starts from zero when the agent does something new in between. Repeating it with nothing new in between is still refused after 5 times a minute, and so are two calls that only take turns.
+- **A long outage at your model provider no longer stops everything.** Errors that go on after a pause make the next pause longer: 1, 2, 4 and then 5 minutes. Nobody has to enter a passcode, and requests go through again once the provider works. A used-up spending cap still stops everything.
+- **`ssh -i <key>` and `ssh-keygen -f <key>` wait for your approval.** They used to be refused, with no way to allow them. Reading or copying a private key is still refused. If the command comes as a list of separate arguments, it is refused as before.
+- **Tools whose name says they delete something important wait for your approval,** such as `delete_user`, `deactivate_application`, `d1_database_delete` or `deleteRepository`. Everyday ones, such as `delete_file`, `delete_comment` and `remove_label`, go through as before. The new rule is `approve-destructive-tool`.
+- **Rules read `camelCase` names too.** A rule for `send_email` now also covers `sendEmail`. That goes for your own rules as well.
+- **`setup` says how many remote servers it doesn't cover,** and gives a `haltwing mcp-http` command for each. Parts of an address that could be a key are not shown.
+- **More calls wait for your approval:** `rm -r ~`, `rm -rf ~//`, `find / -delete`, copying the whole `.ssh` folder, `DELETE … WHERE 1=1`, and `DROP VIEW`, `DROP USER` and `DROP ROLE` in tools that run SQL.
+- A comment of more than 500 characters no longer keeps `DROP … TABLE` from being held, and a long secret in a call no longer keeps the approval card from saying that another match is hidden.
+- **`setup --undo` puts back the exact text of a file,** with its layout, if nothing else in it changed since. Before, short lists were spread over several lines, and servers without `args` got an empty list.
+- If Haltwing takes too long to start during `setup`, it says so instead of `spawnSync … ETIMEDOUT`.
+- The dashboard fits on a phone screen.
+
 ## 0.2.1
 
 This release fixes ways in which ordinary mistakes, such as a double-click or a kill typed in the wrong folder, had the wrong effect. Upgrade if you use 0.2.0.

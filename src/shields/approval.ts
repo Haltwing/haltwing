@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import type { ApprovalStatus, PendingApproval, RuleSeverity } from "../types.js";
+import { neverReached, type DecisionHelp } from "./explain.js";
 import { cutText, showHidden } from "./policy.js";
 import { TelegramApprovalBridge } from "./telegram.js";
 
@@ -17,12 +18,20 @@ const plain = (text: string) =>
   showHidden(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/`/g, "\u02CB");
 
 /** Slack refuses a card with a longer block, and escaping makes a text longer. */
-function forSlack(text: string, max: number): string {
+export function forSlack(text: string, max: number): string {
   for (let keep = max; ; keep = Math.floor(keep / 2)) {
     const escaped = plain(cutText(text, keep));
     if (escaped.length <= max + 60) return escaped;
   }
 }
+
+/** The help in short, above the call itself. */
+const helpForSlack = ({ verdict, does, more, undo, approveIf }: DecisionHelp) =>
+  [
+    `*${verdict}*\n${forSlack(does, 500)}${more ? ` ${forSlack(more, 100)}` : ""}`,
+    `*Can you undo it?* ${forSlack(undo, 200)}`,
+    `*Approve only if* ${forSlack(approveIf, 200)}`,
+  ].join("\n");
 
 const warn = (msg: string) => void process.stderr.write(`[haltwing] ${msg}\n`);
 
@@ -60,6 +69,7 @@ export class ApprovalAirlock {
         botToken: options.telegramBotToken,
         chatId: options.telegramChatId,
         onDecision: (id, decision, decidedBy) => this.decideFromChat(id, decision, decidedBy),
+        stoppedText: (id) => this.stoppedText(id),
       });
     }
   }
@@ -82,6 +92,11 @@ export class ApprovalAirlock {
   /** Whether this proxy holds, or recently held, the call. If not, another proxy may. */
   public knows(id: string): boolean {
     return this.waiters.has(id) || this.history.some((a) => a.id === id);
+  }
+
+  /** That a refused call never reached its server, if this proxy held it and so knows. */
+  public stoppedText(id: string): string | undefined {
+    return this.history.find((a) => a.id === id)?.stopped;
   }
 
   /** What a held call would do, with only the secrets left out. */
@@ -113,6 +128,7 @@ export class ApprovalAirlock {
     ruleDescription: string;
     severity: RuleSeverity;
     wholeCall?: string;
+    help?: DecisionHelp;
     /** Aborted when whoever made the call stops waiting for it. */
     signal?: AbortSignal;
   }): Promise<{ approval: PendingApproval; decision: ApprovalStatus }> {
@@ -172,6 +188,7 @@ export class ApprovalAirlock {
     approval.status = status;
     approval.decidedAt = new Date().toISOString();
     approval.decidedBy = decidedBy;
+    approval.stopped = neverReached(approval);
     this.recordHistory(approval);
     if (status === "killed") this.kill(`Operator killed agent via Airlock approval ${id} (${approval.toolName})`);
     try {
@@ -234,6 +251,7 @@ export class ApprovalAirlock {
                 text: `HALTWING AIRLOCK — ${approval.severity.toUpperCase()} ACTION PAUSED`,
               },
             },
+            ...(approval.help ? [{ type: "section", text: { type: "mrkdwn", text: helpForSlack(approval.help) } }] : []),
             {
               type: "section",
               fields: [

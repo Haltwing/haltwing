@@ -3,12 +3,15 @@ import "./home.js";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import test, { type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { createOperatorRecord } from "../src/shields/operator.js";
 import { splitWrapped } from "../src/shields/scanner.js";
+import { installedAt, planSetup, startProblem, updateFile, type SetupTarget } from "../src/setup.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const CLI = path.resolve(HERE, "../src/cli.js");
@@ -185,7 +188,8 @@ test("scan fails a build at the chosen level, hides secrets, and can't be made t
 
 // Node has no pseudo-terminal of its own. The CI machines and macOS developer tools have Python.
 const TYPE_INTO_TERMINAL = `
-import os, pty, select, sys, time
+import os, pty, select, signal, sys, time
+# "prompt=>answer", or "prompt=>answer=>shell command to run before answering"
 steps = [s.split("=>") for s in sys.argv[1].split("|")]
 pid, fd = pty.fork()
 if pid == 0: os.execvp(sys.argv[2], sys.argv[2:])
@@ -197,7 +201,10 @@ while time.time() < end:
         if not data: break
         out += data
     if steps and steps[0][0].encode() in out[-200:]:
-        time.sleep(0.1); os.write(fd, steps.pop(0)[1].encode() + b"\\r"); out += b"\\n"
+        step = steps.pop(0)
+        if len(step) > 2: os.system(step[2])
+        time.sleep(0.1); os.write(fd, step[1].encode() + b"\\r"); out += b"\\n" * 200
+if time.time() >= end: os.kill(pid, signal.SIGKILL)
 os.waitpid(pid, 0)
 sys.stdout.buffer.write(out)
 `;
@@ -219,4 +226,162 @@ test("the passcode is never shown while typing it, and only works in a terminal"
   assert.match(reset, /Kill switch cleared/);
   assert.ok(!reset.includes("correct horse"));
   assert.equal(run("verify-audit").code, 0);
+});
+
+// ---- An app that is open while setup runs
+
+/** A Claude Code config, and a way to change it as the app does while it is open. */
+function openApp(t: TestContext) {
+  const { home, write, run, env } = fakeHome(t);
+  const db = { type: "stdio", command: "node", args: ["db.js"], env: {} };
+  const file = write(".claude.json", { numStartups: 1, mcpServers: { db } });
+  const target: SetupTarget = { client: "Claude Code", agentId: "claude-code", file };
+  const at = path.join(home, ".haltwing");
+  const edit = (change: (root: { numStartups: number; mcpServers: Record<string, unknown> }) => void) => {
+    const root = read(file);
+    change(root);
+    fs.writeFileSync(file, JSON.stringify(root, null, 2) + "\n");
+  };
+  const plan = () => planSetup([target], installedAt(at), false, at);
+  return { home, write, run, env, file, db, edit, plan, at };
+}
+
+test("setup goes on when the app writes to its file meanwhile, and keeps what it wrote", async (t) => {
+  const { file, edit, plan, at } = openApp(t);
+  const [shown] = plan();
+  edit((root) => void (root.numStartups = 2));
+  let reads = 0;
+  const replan = () => {
+    const plans = plan();
+    if (++reads <= 2) edit((root) => void (root.numStartups = 10 + reads)); // Between reading and writing
+    return plans;
+  };
+  const confirm = () => assert.fail("the servers are the same, so there is nothing to ask");
+  const { backup, problem } = await updateFile(shown, { replan, confirm, home: at, waitMs: 1 });
+  assert.equal(problem, undefined);
+  assert.equal(read(file).numStartups, 12);
+  assert.ok(splitWrapped(read(file).mcpServers.db.command, read(file).mcpServers.db.args));
+  assert.equal(read(backup!).numStartups, 12, "the copy is of what was replaced");
+});
+
+test("setup gives up on a file that never stands still, and leaves it alone", async (t) => {
+  const { file, edit, plan, at } = openApp(t);
+  const [shown] = plan();
+  let n = 100;
+  const replan = () => {
+    const plans = plan();
+    edit((root) => void (root.numStartups = n++));
+    return plans;
+  };
+  const { backup, problem } = await updateFile(shown, { replan, confirm: async () => true, home: at, waitMs: 1 });
+  assert.equal(backup, undefined);
+  assert.match(problem!, /Claude Code kept writing to it/);
+  assert.equal(n, 105, "a few tries");
+  assert.deepEqual([read(file).numStartups, read(file).mcpServers.db.command], [104, "node"]);
+
+  let extra = 0;
+  const others = () => {
+    edit((root) => void (root.mcpServers[`x${extra++}`] = { command: "node", args: [] }));
+    return plan();
+  };
+  assert.match((await updateFile(shown, { replan: others, confirm: async () => true, home: at, waitMs: 1 })).problem!, /servers keep changing/);
+});
+
+test("setup asks again if the servers are other ones, and says plainly what it left out", (t) => {
+  if (spawnSync("python3", ["-c", "import pty"]).status !== 0) return t.skip("needs python3");
+  const { home, write, env, file, db } = openApp(t);
+  const next = path.join(home, "next.json");
+  fs.writeFileSync(next, JSON.stringify({ numStartups: 5, mcpServers: { db, extra: { type: "stdio", command: "node", args: ["extra.js"], env: {} } } }));
+  write(".cursor/mcp.json", { mcpServers: { files: { command: "node", args: ["files.js"] } } });
+  write(".haltwing/operator.json", createOperatorRecord("correct horse battery"));
+  const steps = `2 servers? [Y/n]=>y=>cp '${next}' '${file}'|2 servers? [Y/n]=>n`;
+  const no = spawnSync("python3", ["-c", TYPE_INTO_TERMINAL, steps, process.execPath, CLI, "setup"], { cwd: home, env, encoding: "utf8" }).stdout;
+  assert.match(no, /servers are not the ones listed above any more:[\s\S]*protect\s+extra/, no);
+  assert.match(no, /Restart Cursor to finish/);
+  assert.match(no, /NOT updated:[\s\S]*\.claude\.json[\s\S]*said no/);
+  assert.doesNotMatch(no, /Restart the apps above/);
+  assert.equal(fs.readFileSync(file, "utf8"), fs.readFileSync(next, "utf8"), "not touched after a no");
+});
+
+test("undo brings back the exact text, also of a file in another layout", (t) => {
+  const { write, run } = fakeHome(t);
+  const text = '{\r\n  "mcpServers": {\r\n    "a": { "command": "node" },\r\n    "b": { "command": "node", "args": ["b.js", 8080], "env": { "A": "1" } }\r\n  }\r\n}\r\n';
+  const file = write(".cursor/mcp.json", text);
+  run("setup", "--yes");
+  assert.notEqual(fs.readFileSync(file, "utf8"), text);
+  run("setup", "--undo", "--yes");
+  assert.equal(fs.readFileSync(file, "utf8"), text);
+
+  run("setup", "--yes");
+  const changed = read(file);
+  changed.mcpServers.c = { command: "node", args: ["c.js"] };
+  fs.writeFileSync(file, JSON.stringify(changed, null, 2));
+  run("setup", "--undo", "--yes");
+  assert.deepEqual(read(file).mcpServers.c, { command: "node", args: ["c.js"] }, "what was added since stays");
+  assert.deepEqual(read(file).mcpServers.a.command, "node");
+});
+
+test("a start that takes too long is named as that", (t) => {
+  const { write } = fakeHome(t);
+  const launcher = write("slow", "#!/bin/sh\nexec sleep 5\n", 0o755);
+  assert.match(startProblem({ launcher, cli: "x", config: "x" }, 1000)!, /took longer than 1 seconds to start.*Run setup again/);
+});
+
+test("setup says which remote servers it doesn't cover, with a command that works, and never shows a key", async (t) => {
+  const { home, write, run, env } = fakeHome(t);
+  const upstream = http.createServer((req, res) => {
+    req.resume().on("end", () => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { tools: [{ name: `asked ${req.url}`, inputSchema: { type: "object" } }] } }));
+    });
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, resolve));
+  t.after(() => upstream.close());
+  // An address that is this computer, but doesn't look like it.
+  const far = `http://[::ffff:7f00:1]:${(upstream.address() as { port: number }).port}/mcp`;
+  const file = write(".cursor/mcp.json", {
+    mcpServers: {
+      db: { command: "node", args: ["db.js"] },
+      far: { url: far },
+      zap: { url: "https://mcp.zap.example/api/s/NjZmYz0aBc/mcp?token=leaktoken&leakname&read_only=true", headers: { Authorization: "Bearer leakheader" } },
+      login: { url: "https://leakuser:leakpass@login.example/lowercasebutlongleak" },
+      old: { type: "sse", url: "https://old.example/events?key=leakold" },
+      mine: { url: "http://localhost:8800" },
+    },
+  });
+  write(".claude.json", { mcpServers: { far: { type: "http", url: far }, db: { type: "http", url: "https://db.example/mcp" } } });
+
+  for (const args of [["--dry-run"], ["--yes"]]) {
+    const { out, code } = run("setup", ...args);
+    assert.equal(code, 0, out);
+    assert.match(out, /NOT covered: 5 remote servers\. They run somewhere else/);
+    assert.doesNotMatch(out, /leak|NjZm/, "no part of an address that could be a key");
+    assert.match(out, /--upstream 'https:\/\/mcp\.zap\.example\/api\/s\/HIDDEN\/mcp\?token=HIDDEN&HIDDEN&read_only=true'/);
+    assert.match(out, /--name db-remote .*'https:\/\/db\.example\/mcp'/, "not the name of the local server, whose tools are pinned");
+    assert.match(out, /far {2}\(Claude Code, Cursor\)/, "once for both apps");
+    assert.match(out, /old {2}\(Cursor\)\n.*older SSE protocol/);
+    assert.match(out, /not checked\s+mine/);
+    const ports = [...out.matchAll(/--port (\d+)/g)].map((m) => m[1]);
+    assert.equal(new Set(ports).size, 4);
+    assert.equal(out.includes("Run setup first"), args[0] === "--dry-run");
+  }
+  assert.equal(read(file).mcpServers.far.url, far, "their entries stay as they are");
+  assert.doesNotMatch(run("setup", "--undo", "--dry-run").out, /NOT covered/);
+
+  const command = /npx (haltwing mcp-http --name far .*)/.exec(run("setup", "--dry-run").out)![1];
+  const proxy = spawn("sh", ["-c", `exec "$NODE" "$CLI" ${command.replace(/^haltwing /, "").replace(/--port \d+/, "--port 0")} --no-ui`], { cwd: home, env: { ...env, NODE: process.execPath, CLI } });
+  t.after(() => proxy.kill());
+  const url = await new Promise<string>((resolve, reject) => {
+    let out = "";
+    const listen = (chunk: Buffer) => {
+      out += chunk;
+      const at = /listening on (\S+)/.exec(out);
+      if (at) resolve(at[1]);
+    };
+    proxy.stdout.on("data", listen);
+    proxy.stderr.on("data", listen);
+    proxy.on("exit", () => reject(new Error(out)));
+  });
+  const answer = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
+  assert.match(await answer.text(), /asked \/mcp/);
 });

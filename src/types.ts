@@ -1,3 +1,5 @@
+import type { DecisionHelp } from "./shields/explain.js";
+
 export type JsonRpcId = string | number | null;
 
 export interface JsonRpcRequest {
@@ -129,6 +131,10 @@ export interface PendingApproval {
   status: ApprovalStatus;
   decidedAt?: string;
   decidedBy?: string;
+  /** What the call would do, in plain words. Missing if it could not be worked out, or from an older proxy. */
+  help?: DecisionHelp;
+  /** Set once the call was refused: that it never reached the server. */
+  stopped?: string;
 }
 
 export interface AuditEntry {

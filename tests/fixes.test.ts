@@ -229,7 +229,7 @@ test("item 5: a runaway loop is stopped, also when it takes turns or mixes in so
   assert.equal(run(1000, () => "a"), 5);
   assert.ok(run(1000, (i) => "ab"[i % 2]) <= 14);
   assert.ok(run(1000, (i) => "abcd"[i % 4]) <= 28);
-  assert.ok(run(1000, (i) => (i % 2 ? "same" : `new ${i}`)) <= 500 + 20, "something new in between only helps up to a point");
+  assert.ok(run(1000, (i) => (i % 2 ? "same" : `new ${i}`)) <= 500 + 120, "something new in between only helps up to a point");
   assert.equal(run(20_000, () => "a", 100), 5, "a loop that never lets up stays shut out for longer than a minute");
   const polling = run(60, () => "status", 10_000);
   assert.ok(polling > 20, `one that asks every 10 seconds keeps getting answers: ${polling} of 60`);

@@ -34,15 +34,17 @@ interface Kill {
 interface CallHistory {
   /** Every time this exact call was made. */
   times: number[];
-  /** The ones that look like a loop, because nothing new had happened since the time before. */
+  /** The latest ones in a row that look like a loop, because nothing new had happened since the time before. */
   repeats: number[];
   lastTurn: number;
   blockedUntil: number;
   blockedAttempts: number;
 }
 
-/** However much else happens in between, this many times the limit is a loop. */
-const LOOP_CEILING = 4;
+/** However much else happens in between, this many times the limit is a loop. A browser agent looks at its page after every click, once a second or so. */
+const LOOP_CEILING = 24;
+/** Each pause for errors is twice as long as the one before, up to this many windows. */
+const LONGEST_PAUSE = 5;
 const HOUR_MS = 60 * 60 * 1000;
 /** Up to this part of a cap one request may go ahead alone, whatever it could cost. From there on, the budget counts as used up. */
 const NEARLY_SPENT = 0.9;
@@ -159,8 +161,9 @@ export class CircuitBreakerShield {
   private readonly failureTimestamps: number[] = [];
   private pausedUntil = 0;
   private pauseReason = "";
-  /** Until then, another storm of errors stops everything. */
+  /** Until then, another storm of errors belongs to the one before, and pauses for longer. */
   private stormUntil = 0;
+  private stormsInARow = 0;
   private totalBlocked = 0;
   private totalAllowed = 0;
 
@@ -271,6 +274,7 @@ export class CircuitBreakerShield {
     this.failureTimestamps.length = 0;
     this.pausedUntil = 0;
     this.stormUntil = 0;
+    this.stormsInARow = 0;
     this.calls.clear();
   }
 
@@ -305,7 +309,7 @@ export class CircuitBreakerShield {
     // Dates in the future were taken before the clock was set back. They would never expire.
     const current = (times: number[]) => times.filter((t) => t >= now - windowMs && t <= now);
     for (const times of [this.errorTimestamps, this.failureTimestamps]) times.splice(0, times.length, ...current(times));
-    if (this.pausedUntil > now + windowMs) this.pausedUntil = 0;
+    if (this.pausedUntil > now + LONGEST_PAUSE * windowMs) this.pausedUntil = 0;
     for (const [key, call] of this.calls) {
       if (call.blockedUntil > now && call.blockedUntil <= now + windowMs) continue;
       call.times = current(call.times);
@@ -362,7 +366,13 @@ export class CircuitBreakerShield {
    * costs at least, and `possibleUsd` at most: that much is held until `release` is called.
    */
   public checkBeforeCall(actionKey: string, payload: unknown, costUsd = 0, watchForLoops = true, possibleUsd = costUsd): CircuitCheckResult {
-    return this.counted(this.firstCheck(actionKey, payload, costUsd, watchForLoops, possibleUsd));
+    return this.firstCheck(actionKey, payload, costUsd, watchForLoops, possibleUsd);
+  }
+
+  /** Counts one call for the console, once it is known how it ended. A call that is allowed here can still be held and denied. */
+  public countOutcome(ran: boolean): void {
+    if (ran) this.totalAllowed++;
+    else this.totalBlocked++;
   }
 
   /**
@@ -380,13 +390,7 @@ export class CircuitBreakerShield {
       // A kill, a pause or a spent budget may have come up since.
       check = this.stopped(costUsd) ?? this.takeRoom(possibleUsd, costUsd);
     }
-    return this.counted(check);
-  }
-
-  private counted(check: CircuitCheckResult): CircuitCheckResult {
-    if (check.allowed) this.totalAllowed++;
-    else this.totalBlocked++;
-    return { ...check, stats: this.getStats() };
+    return check;
   }
 
   private refusal(code: CircuitCheckResult["code"], reason: string, more: Partial<CircuitCheckResult> = {}): CircuitCheckResult {
@@ -462,8 +466,8 @@ export class CircuitBreakerShield {
 
   /**
    * Returns until when this exact call is refused, or 0. Asking the same thing again after something
-   * new was done is ordinary work: a click, a look at the page, another click. Two calls taking turns
-   * are not, because neither of them is new any more.
+   * new was done is ordinary work: a click, a look at the page, another click. So something new starts the
+   * count again. Two calls taking turns don't, because neither of them is new any more.
    */
   private countCall(call: string, now: number): number {
     const key = crypto.createHash("sha256").update(call).digest("hex");
@@ -480,7 +484,8 @@ export class CircuitBreakerShield {
       if (++history.blockedAttempts > 2 * max) history.blockedUntil = now + windowMs;
       return history.blockedUntil;
     }
-    if (this.lastNewTurn <= history.lastTurn || history.lastTurn === 0) history.repeats.push(now);
+    if (this.lastNewTurn > history.lastTurn) history.repeats = [];
+    history.repeats.push(now);
     history.times.push(now);
     history.lastTurn = turn;
     if (history.repeats.length <= max && history.times.length <= LOOP_CEILING * max) return 0;
@@ -495,11 +500,11 @@ export class CircuitBreakerShield {
   }
 
   /**
-   * For a model API that refuses or breaks. Several agents may run into the same short trouble at once, so
-   * enough errors first pause this proxy. If they go on right after the pause, retrying them can get
-   * expensive, and everything stops. Returns what this error set off, if anything.
+   * For a model API that refuses or breaks. Enough errors pause this proxy. If they go on right after
+   * the pause, the next one is longer. It never needs a person: once the API works again, so does this. Returns what this error
+   * set off, if anything.
    */
-  public recordError(statusOrCode: string | number = "unknown", now = Date.now()): "SERVER_PAUSED" | "ERROR_STORM" | null {
+  public recordError(statusOrCode: string | number = "unknown", now = Date.now()): "SERVER_PAUSED" | null {
     // Answers to requests from before the pause. They say nothing about what comes after it.
     if (this.pausedUntil > now) return null;
     this.errorTimestamps.push(now);
@@ -508,13 +513,11 @@ export class CircuitBreakerShield {
     if (count < this.config.maxErrorsInWindow) return null;
     const { windowMs } = this.config;
     const what = `The model API keeps refusing or failing (${count} times in ${Math.round(windowMs / 1000)}s, last: ${statusOrCode})`;
-    if (this.stormUntil > now && this.stormUntil <= now + 2 * windowMs) {
-      this.engageKillSwitch(`${what}, also after a pause`);
-      return "ERROR_STORM";
-    }
+    const goesOn = this.stormUntil > now && this.stormUntil <= now + (LONGEST_PAUSE + 1) * windowMs;
+    this.stormsInARow = goesOn ? this.stormsInARow + 1 : 1;
     this.errorTimestamps.length = 0;
-    this.pausedUntil = now + windowMs;
-    this.pauseReason = what;
+    this.pausedUntil = now + Math.min(LONGEST_PAUSE, 2 ** (this.stormsInARow - 1)) * windowMs;
+    this.pauseReason = goesOn ? `${what}, also after a pause` : what;
     this.stormUntil = this.pausedUntil + windowMs;
     return "SERVER_PAUSED";
   }

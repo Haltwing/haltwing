@@ -509,7 +509,7 @@ test("item 10: a dry run says it and changes nothing, and pins only move with a 
 
 // ---- 13. Errors
 
-test("item 13: a hiccup pauses the model proxy, and only errors that go on after it stop everything", async (t) => {
+test("item 13: a hiccup pauses the model proxy, and errors that go on after it pause it for longer", async (t) => {
   let status = 429;
   const x = await llm(t, (_req, res) => void res.writeHead(status, { "content-type": "application/json" }).end(usage(1)), { windowMs: 400 });
   let i = 0;
@@ -527,7 +527,12 @@ test("item 13: a hiccup pauses the model proxy, and only errors that go on after
   assert.equal(x.circuit.isKillSwitchEngaged(), false, "the first trouble was over");
   await pause();
   await eight();
-  assert.equal(x.circuit.isKillSwitchEngaged(), true);
+  assert.equal(x.circuit.isKillSwitchEngaged(), false, "nobody has to enter a passcode for the provider's trouble");
+  await pause();
+  assert.equal((await eight())[0].status, 503, "the second pause is longer than the first");
+  status = 200;
+  await pause();
+  assert.ok((await eight()).every((r) => r.status === 200), "it goes on by itself");
 });
 
 // ---- What a second reader found in these fixes

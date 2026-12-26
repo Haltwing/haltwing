@@ -6,6 +6,8 @@ export interface TelegramBridgeOptions {
   chatId: string;
   /** Return "unknown" if another proxy may hold the call, or "refused" (or false) if nothing changed. */
   onDecision: (approvalId: string, decision: "approved" | "denied" | "killed", decidedBy: string) => unknown;
+  /** What to add once a call was refused. */
+  stoppedText?: (approvalId: string) => string | undefined;
   apiBaseUrl?: string;
 }
 
@@ -24,7 +26,8 @@ const TIMEOUT_MS = 10_000;
 /** How long an answer for another proxy stays in the shared inbox before anyone may clear it. */
 const FOREIGN_MS = 30_000;
 
-/** One message holds 4096 characters, and Telegram refuses a longer one. */
+/** One message holds 4096 characters, and Telegram refuses a longer one. The rest is for the answer that is added later. */
+const MAX_TEXT = 3700;
 const short = (text: string) => showHidden(cutText(text, 250));
 const pause = (ms: number) => new Promise<void>((r) => setTimeout(r, ms).unref());
 const warn = (msg: string) => void process.stderr.write(`[haltwing] ${msg}\n`);
@@ -37,6 +40,7 @@ export class TelegramApprovalBridge {
   private readonly botToken: string;
   private readonly chatId: string;
   private readonly onDecision: TelegramBridgeOptions["onDecision"];
+  private readonly stoppedText: NonNullable<TelegramBridgeOptions["stoppedText"]>;
   private readonly apiBase: string;
   private polling = false;
   private offset = 0;
@@ -49,6 +53,7 @@ export class TelegramApprovalBridge {
     this.botToken = options.botToken;
     this.chatId = String(options.chatId);
     this.onDecision = options.onDecision;
+    this.stoppedText = options.stoppedText ?? (() => undefined);
     this.apiBase = (options.apiBaseUrl ?? "https://api.telegram.org").replace(/\/+$/, "");
   }
 
@@ -58,15 +63,20 @@ export class TelegramApprovalBridge {
 
   public async sendApprovalCard(approval: PendingApproval): Promise<void> {
     this.ensurePolling();
-    const text = [
+    const { help } = approval;
+    const head = [
       `HALTWING AIRLOCK [${approval.severity.toUpperCase()}]`,
+      ...(help
+        ? ["", help.verdict, `${short(help.does)}${help.more ? ` ${short(help.more)}` : ""}`, `Can you undo it? ${short(help.undo)}`, `Approve only if ${short(help.approveIf)}`, ""]
+        : []),
       `Agent: ${short(approval.agentId)}`,
       `Server: ${short(approval.serverId)}`,
       `Tool: ${short(approval.toolName)}`,
       `Rule: ${short(approval.ruleDescription)}`,
       "",
-      cutText(approval.redactedArgs, 2500),
+      "",
     ].join("\n");
+    const text = head + cutText(approval.redactedArgs, Math.min(2500, Math.max(500, MAX_TEXT - 50 - head.length)));
 
     try {
       const res = await fetch(this.endpoint("sendMessage"), {
@@ -173,6 +183,7 @@ export class TelegramApprovalBridge {
     const result = this.onDecision(approvalId, action, actor);
     if (result === "unknown") return "unknown";
     const applied = result !== false && result !== "refused";
+    const stopped = applied ? this.stoppedText(approvalId) : undefined;
     const outcome = applied
       ? `${action.toUpperCase()} by ${actor}`
       : `NOT ${action.toUpperCase()}: already resolved, or the kill switch is on`;
@@ -196,7 +207,7 @@ export class TelegramApprovalBridge {
           body: JSON.stringify({
             chat_id: this.chatId,
             message_id: cb.message.message_id,
-            text: `${cb.message.text ?? ""}\n\n[${applied ? "DECIDED: " : ""}${outcome}]`,
+            text: `${cb.message.text ?? ""}\n\n[${applied ? "DECIDED: " : ""}${outcome}]${stopped ? `\n\nSTOPPED. ${stopped}` : ""}`,
           }),
         });
       }
