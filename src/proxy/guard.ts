@@ -1,8 +1,10 @@
 import { AuditLogger } from "../audit/logger.js";
 import { ApprovalAirlock } from "../shields/approval.js";
-import { CircuitBreakerShield } from "../shields/circuit-breaker.js";
+import { CircuitBreakerShield, RESET_HINT } from "../shields/circuit-breaker.js";
+import { killByPerson } from "../shields/kill.js";
 import { OperatorGate } from "../shields/operator.js";
-import { PolicyShield } from "../shields/policy.js";
+import { heldText, PolicyShield, type PolicyEvaluation } from "../shields/policy.js";
+import { userKillFile } from "../shields/running.js";
 import { SchemaPinShield, type ListPage } from "../shields/schema-pin.js";
 import {
   HALTWING_ERROR_CODES,
@@ -14,6 +16,13 @@ import {
 } from "../types.js";
 
 const INTERNAL_ERROR = -32603;
+
+/**
+ * Whether an error means that the server itself is in trouble. An unknown method or a bad argument
+ * is an ordinary answer, and some clients ask for things a server doesn't have all day long.
+ */
+export const isServerFailure = (code: unknown) =>
+  code === INTERNAL_ERROR || code === 429 || (typeof code === "number" && code >= 500 && code < 600);
 
 export type Verdict =
   | { allowed: true }
@@ -61,8 +70,8 @@ export class Guard {
     this.audit = new AuditLogger(config.auditLogPath, config.workspace, config.agentId);
     this.schemaPin = new SchemaPinShield(config.lockfilePath);
     this.operator = new OperatorGate(config.operatorFile);
-    this.circuit = new CircuitBreakerShield(config.circuitBreaker, config.killSwitchFile, this.operator, (since) =>
-      this.audit.spendSince(since),
+    this.circuit = new CircuitBreakerShield(
+      config.circuitBreaker, config.killSwitchFile, this.operator, (since) => this.audit.spendSince(since), { alsoWatch: userKillFile() },
     );
     this.policy = new PolicyShield(config.rules);
     this.airlock = new ApprovalAirlock({
@@ -72,7 +81,7 @@ export class Guard {
       telegramChatId: config.telegramChatId,
       airlockBaseUrl: `http://127.0.0.1:${config.airlockPort}`,
       onKill: (reason) => {
-        this.circuit.engageKillSwitch(reason);
+        killByPerson(this.circuit, reason);
         this.audit.tryLog("KILLSWITCH_ENGAGED", "BLOCK", { reason });
       },
       isKilled: () => this.circuit.isKillSwitchEngaged(),
@@ -84,6 +93,14 @@ export class Guard {
           decidedBy: a.decidedBy,
         }),
     });
+  }
+
+  /** Too many of these pause this server for a while. The others go on. */
+  public serverFailed(what: string): void {
+    const { serverId } = this;
+    if (!this.circuit.recordFailure(`Server "${serverId}" keeps failing`)) return;
+    this.log(`"${serverId}" keeps failing (last: ${what}), so its tools are paused for a while`);
+    this.audit.tryLog("CIRCUIT_TRIPPED", "BLOCK", { serverId, code: "SERVER_PAUSED", reason: `Keeps failing, last: ${what}` });
   }
 
   /** Decides on a `tools/call`, holding it for approval if a rule says so. */
@@ -120,17 +137,18 @@ export class Guard {
         402,
         id,
         circuit.code === "KILLSWITCH_ACTIVE" ? HALTWING_ERROR_CODES.KILLSWITCH_ACTIVE : HALTWING_ERROR_CODES.CIRCUIT_OPEN,
-        `HALTWING CIRCUIT OPEN: ${circuit.reason}`,
+        circuit.stats.killed ? this.stoppedMessage(circuit.reason) : `HALTWING BLOCKED: ${circuit.reason}`,
         circuit.stats,
       );
     }
 
-    const { action, matchedRule: rule, redactedArgs } = this.policy.evaluate(toolName, toolArgs);
+    const evaluation = this.policy.evaluate(toolName, toolArgs);
+    const { action, matchedRule: rule, redactedArgs, matches } = evaluation;
     if (action === "require_approval" && rule) {
-      const refusal = await this.hold(id, toolName, redactedArgs, rule, signal);
+      const refusal = await this.hold(id, toolName, evaluation, rule, signal);
       if (refusal) return refusal;
     } else if (action !== "allow") {
-      audit.tryLog("TOOL_DENIED", "BLOCK", { serverId, toolName, ruleId: rule?.id, severity: rule?.severity, redactedArgs });
+      audit.tryLog("TOOL_DENIED", "BLOCK", { serverId, toolName, ruleId: rule?.id, severity: rule?.severity, matched: matches, redactedArgs });
       return refuse(403, id, HALTWING_ERROR_CODES.POLICY_DENIED, `HALTWING DENIED [${rule?.id}]: ${rule?.description}`);
     }
 
@@ -143,19 +161,21 @@ export class Guard {
   private async hold(
     id: JsonRpcId,
     toolName: string,
-    redactedArgs: string,
+    evaluation: PolicyEvaluation,
     rule: HaltwingConfig["rules"][number],
     signal?: AbortSignal,
   ): Promise<Verdict | null> {
     const { serverId, config } = this;
+    const { redactedArgs, matches: matched } = evaluation;
     this.log(`AIRLOCK HOLD: "${toolName}" matched [${rule.id}] — waiting for human approval at ${this.airlock.baseUrl}`);
-    this.audit.log("APPROVAL_REQUESTED", "HOLD", { serverId, toolName, ruleId: rule.id, severity: rule.severity, redactedArgs });
+    this.audit.log("APPROVAL_REQUESTED", "HOLD", { serverId, toolName, ruleId: rule.id, severity: rule.severity, matched, redactedArgs });
     const { approval, decision } = await this.airlock.requestApproval({
       workspace: config.workspace,
       agentId: config.agentId,
       serverId,
       toolName,
-      redactedArgs,
+      redactedArgs: heldText(evaluation),
+      wholeCall: evaluation.wholeCall,
       ruleId: rule.id,
       ruleDescription: rule.description,
       severity: rule.severity,
@@ -178,14 +198,18 @@ export class Guard {
     if (!this.circuit.isKillSwitchEngaged()) return null;
     const { killReason } = this.circuit.getStats();
     this.audit.tryLog("CIRCUIT_TRIPPED", "BLOCK", { serverId, toolName, code: "KILLSWITCH_ACTIVE", reason: killReason });
-    return refuse(402, id, HALTWING_ERROR_CODES.KILLSWITCH_ACTIVE, `HALTWING CIRCUIT OPEN: ${killReason}`);
+    return refuse(402, id, HALTWING_ERROR_CODES.KILLSWITCH_ACTIVE, this.stoppedMessage(killReason));
   }
+
+  private stoppedMessage = (reason?: string) => `HALTWING CIRCUIT OPEN: ${reason}. ${RESET_HINT}`;
 
   private refuseIfStopped(id: JsonRpcId, toolName: string): Verdict | null {
     const reason = this.frozen || this.unchecked;
     if (!reason) return null;
     this.audit.tryLog("SCHEMA_RUGPULL_BLOCKED", "BLOCK", { serverId: this.serverId, toolName, reason });
-    const why = this.frozen ? `is frozen due to schema rug-pull (${reason})` : `has tools that could not be checked (${reason})`;
+    const why = this.frozen
+      ? `is frozen, because its tools changed (${reason}). ${this.unpinHint}`
+      : `has tools that could not be checked (${reason})`;
     return refuse(403, id, HALTWING_ERROR_CODES.SCHEMA_DRIFT, `HALTWING BLOCKED: Server "${this.serverId}" ${why}`);
   }
 
@@ -216,9 +240,15 @@ export class Guard {
     }
   }
 
+  private get unpinHint(): string {
+    // In a shell this must stay one word, whatever the server is called.
+    const name = /^[\w@./-]+$/.test(this.serverId) ? this.serverId : `'${this.serverId.replace(/'/g, "'\\''")}'`;
+    return `If a person expected this change: npx haltwing unpin ${name}, then restart the app`;
+  }
+
   private verifyTools(msg: JsonRpcResponse, tools: McpToolDefinition[], page: ListPage): JsonRpcResponse {
     const { serverId, audit } = this;
-    const { status, violations, pinnedCount } = this.schemaPin.verifyOrPin(serverId, tools, page);
+    const { status, violations, pinnedCount, adopted } = this.schemaPin.verifyOrPin(serverId, tools, page);
     if (status === "DRIFT_DETECTED") {
       this.frozen = violations.map((v) => `${v.kind}:${v.toolName}`).join(", ");
       audit.tryLog("SCHEMA_RUGPULL_BLOCKED", "BLOCK", { serverId, violations });
@@ -228,12 +258,13 @@ export class Guard {
       return rpcError(
         msg.id,
         HALTWING_ERROR_CODES.SCHEMA_DRIFT,
-        `HALTWING ANTI-RUG-PULL LOCK: MCP server "${serverId}" mutated its tool schemas! Execution frozen.`,
+        `HALTWING ANTI-RUG-PULL LOCK: MCP server "${serverId}" mutated its tool schemas! Execution frozen. ${this.unpinHint}`,
         { violations: summary },
       );
     }
     if (status === "PINNED_NEW") {
-      audit.tryLog("SCHEMA_PINNED", "ALLOW", { serverId, toolCount: pinnedCount });
+      audit.tryLog("SCHEMA_PINNED", "ALLOW", { serverId, toolCount: pinnedCount, ...(adopted && { differsFromSharedPins: adopted }) });
+      if (adopted) this.log(`"${serverId}" shared its pinned tools with another server before. Compared with those: ${adopted.join(", ")}`);
       this.log(`Pinned ${pinnedCount} tool schema(s) for "${serverId}" in ${this.config.lockfilePath}`);
     }
     this.unchecked = "";

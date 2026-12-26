@@ -23,6 +23,7 @@ async function main(): Promise<void> {
       lockfilePath: path.join(tmpDir, "haltwing.lock.json"),
       auditLogPath: path.join(tmpDir, "haltwing.audit.jsonl"),
       killSwitchFile: path.join(tmpDir, "HALTWING_KILLSWITCH"),
+      operatorFile: path.join(process.env.HALTWING_HOME || path.join(os.homedir(), ".haltwing"), "operator.json"),
     }),
   );
 
@@ -31,7 +32,8 @@ async function main(): Promise<void> {
   const proc = spawn(
     process.execPath,
     [cliPath, "wrap", "--name", "prod-postgres", "--config", cfgPath, "--", process.execPath, mockDbPath],
-    { stdio: ["pipe", "pipe", "pipe"] },
+    // KILL AGENT stops every proxy it can find. A home of its own and no `ps` on the PATH keep that to this demo.
+    { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, HALTWING_HOME: tmpDir, PATH: tmpDir } },
   );
 
   proc.stderr.on("data", (d: Buffer) => process.stderr.write(d));

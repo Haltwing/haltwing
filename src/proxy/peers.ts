@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { HaltwingConfig } from "../types.js";
+import { isRunning } from "../util/process.js";
 
 /**
  * Proxies that share an audit log find each other here, so any one Airlock can show and settle
@@ -13,6 +14,17 @@ export interface Peer {
 }
 
 export const PEER_HEADER = "x-haltwing-peer";
+/** When an approval sent on to another proxy stops being valid, in milliseconds since 1970. */
+export const DEADLINE_HEADER = "x-haltwing-before";
+/** Stands in for the status of a proxy that is there but doesn't answer, because it hangs or is paused. */
+export const NO_REPLY = 0;
+const DECIDE_WITHIN_MS = 1000;
+
+export interface PeerReply {
+  peer: Peer;
+  status: number;
+  body: unknown;
+}
 const LOCAL_URL = /^http:\/\/127\.0\.0\.1:\d{1,5}$/;
 
 export const peerDirectory = (config: Pick<HaltwingConfig, "auditLogPath">) =>
@@ -60,32 +72,33 @@ export class PeerRegistry {
     });
   }
 
+  /**
+   * Passes a decision on. A proxy that hangs may read it much later, when the person was told that
+   * it failed, so it has a deadline. The answer gets longer than that, so a decision in time is heard of.
+   */
+  public decide(pathname: string, init: RequestInit): Promise<PeerReply[]> {
+    const headers = { ...(init.headers as Record<string, string>), [DEADLINE_HEADER]: String(Date.now() + DECIDE_WITHIN_MS) };
+    return this.ask(pathname, { ...init, headers }, 2.5 * DECIDE_WITHIN_MS);
+  }
+
   /** Asks every other proxy at once. Ones that have exited are dropped from the list. */
-  public async ask(pathname: string, init: RequestInit = {}): Promise<Array<{ peer: Peer; status: number; body: unknown }>> {
+  public async ask(pathname: string, init: RequestInit = {}, timeoutMs = 1000): Promise<PeerReply[]> {
     const replies = await Promise.all(
       this.list().map(async ({ file, ...peer }) => {
         try {
           const res = await fetch(peer.url + pathname, {
             ...init,
             headers: { "content-type": "application/json", ...(init.headers as Record<string, string>), [PEER_HEADER]: "1" },
-            signal: AbortSignal.timeout(1000),
+            signal: AbortSignal.timeout(timeoutMs),
           });
           return { peer, status: res.status, body: (await res.json()) as unknown };
-        } catch {
+        } catch (err) {
           if (!isRunning(peer.pid)) fs.rmSync(file, { force: true });
+          else if ((err as Error).name === "TimeoutError") return { peer, status: NO_REPLY, body: null };
           return null;
         }
       }),
     );
     return replies.filter((r) => r !== null);
-  }
-}
-
-function isRunning(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === "EPERM";
   }
 }

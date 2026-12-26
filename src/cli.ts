@@ -6,12 +6,14 @@ import { DEFAULT_CONFIG, loadConfig } from "./config.js";
 import { startLlmHttpProxy } from "./proxy/llm-http.js";
 import { startMcpHttpProxy } from "./proxy/mcp-http.js";
 import { McpStdioProxy } from "./proxy/mcp-stdio.js";
-import { CircuitBreakerShield } from "./shields/circuit-breaker.js";
+import { clearKillFile, killFilesNamedIn, readKillFile, usedUpCap } from "./shields/circuit-breaker.js";
+import { killEverywhere } from "./shields/kill.js";
 import { createOperatorRecord, haltwingHome, OperatorGate, resetMessage, saveOperatorRecord, unlockOperator } from "./shields/operator.js";
+import { proxiesWithOtherPasscode, registeredProxies, registerRunning, stillOtherPasscode, setupKillFile, userKillFile } from "./shields/running.js";
 import { atLeast, githubAnnotation, redactReport, SEVERITIES } from "./shields/scan-output.js";
 import { discoverLocalMcpConfigs, discoverRepoMcpConfigs, scanMcpConfigFile, type FindingSeverity, type ScanReport } from "./shields/scanner.js";
 import { SchemaPinShield } from "./shields/schema-pin.js";
-import { applyPlan, install, installedAt, planSetup, setupTargets, type FilePlan } from "./setup.js";
+import { applyPlan, install, installedAt, packageVersion, planSetup, readPinHistory, setupTargets, startProblem, type FilePlan } from "./setup.js";
 import { ask, isInteractive } from "./util/prompt.js";
 import type { HaltwingConfig } from "./types.js";
 
@@ -20,6 +22,8 @@ function printHelp(): void {
 HALTWING — Zero-dependency MCP & AI-Agent Kill-Switch Firewall
 
 Usage:
+  haltwing --version
+
   haltwing init
       Write a default haltwing.config.json into the current directory.
 
@@ -40,7 +44,7 @@ Usage:
       with all 3 Haltwing shields enabled.
 
   haltwing llm-proxy --upstream <url> [--port 8787] [--config <path>] [--no-ui]
-      Run a drop-in OpenAI/Anthropic HTTP proxy enforcing hard dollar caps & 429 loop cutoffs.
+      Run a drop-in OpenAI/Anthropic HTTP proxy enforcing dollar caps & 429 loop cutoffs.
 
   haltwing scan [path...] [--repo] [--json] [--fail-on low|medium|high|critical]
       Audit local Claude Desktop / Cursor / project mcp.json files for leaked secrets,
@@ -49,13 +53,14 @@ Usage:
       code is 1 if anything is at least that serious. An unreadable file always exits 2.
 
   haltwing kill [reason]
-      Immediately engage the global HALTWING_KILLSWITCH file across all active proxies.
+      Stop every running proxy of yours, whichever folder you are in, and any that starts later.
+      Exits with 1 and names them if there are proxies it can't be sure about.
 
   haltwing reset
-      Lift the kill switch and reset circuit breaker state. Asks for your passcode.
+      Lift the kill switch, wherever it was engaged. Says why it was on and asks for your passcode.
 
   haltwing unpin [serverId]
-      Clear pinned MCP tool hashes from haltwing.lock.json.
+      Clear pinned MCP tool hashes from haltwing.lock.json. Restart the AI app afterwards.
 
   haltwing verify-audit [path]
       Cryptographically verify the SHA-256 hash chain of haltwing.audit.jsonl.
@@ -71,10 +76,10 @@ function getFlag(args: string[], flag: string): string | undefined {
 
 /**
  * After `haltwing setup` the proxies share one config in the home folder. Typing `haltwing kill`
- * anywhere has to reach them, unless the current folder has a config of its own.
+ * anywhere has to reach them, and the caps set there have to count for `llm-proxy`, unless the current folder has a config of its own.
  */
 function sharedConfig(cmd: string): string | undefined {
-  if (!["kill", "reset", "unpin", "verify-audit", "passcode"].includes(cmd)) return undefined;
+  if (!["kill", "reset", "unpin", "verify-audit", "passcode", "llm-proxy"].includes(cmd)) return undefined;
   if (fs.existsSync(path.resolve(process.cwd(), "haltwing.config.json"))) return undefined;
   const shared = path.join(haltwingHome(), "haltwing.config.json");
   return fs.existsSync(shared) ? shared : undefined;
@@ -93,9 +98,89 @@ async function setPasscode(operatorFile: string): Promise<void> {
   if (current) console.log("Restart your AI apps: proxies that are already running still expect the old one.");
 }
 
+const counted = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+
+/** Stops every proxy of this user, and says which ones it can't be sure about. */
+function killEverything(configPath: string | undefined, reason: string): void {
+  const own: string[] = [];
+  try {
+    // An emergency stop only needs to know where the kill switch is, so other mistakes don't matter.
+    own.push(loadConfig(configPath, { validate: false }).killSwitchFile);
+  } catch (err) {
+    console.error(`Warning: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const { stopped, unsure, failed, sawProcesses } = killEverywhere(reason, own);
+  if (failed.length > 0) throw new Error(`The kill switch could not be saved, so proxies that watch these files were NOT stopped:\n  ${failed.join("\n  ")}`);
+
+  console.log(`KILL SWITCH ENGAGED: ${userKillFile()} (${reason})`);
+  console.log(
+    stopped.length > 0
+      ? `Stopped ${counted(stopped.length, "running proxy", "running proxies")}: ${stopped.map((r) => r.serverId).join(", ")}`
+      : "No proxy of this version is running. Any that starts now is stopped too.",
+  );
+  if (!sawProcesses) console.error("The list of processes can't be read. Proxies older than 0.2.1 that were started in other folders may still run.");
+  if (unsure.length > 0) {
+    console.error(`\nNOT stopped, as far as Haltwing can tell:`);
+    for (const { pid, command } of unsure) console.error(`  process ${pid}: ${command.slice(0, 200)}`);
+    console.error("They run an older version, or use another HALTWING_HOME. Quit the app that started them, or run this again in the folder they were started from.");
+  }
+  if (!sawProcesses || unsure.length > 0) process.exitCode = 1;
+  console.log("To let agents run again: haltwing reset");
+}
+
+/** Lifts every kill that this passcode can lift, wherever `haltwing kill` or a proxy wrote it. */
+async function resetEverything(config: HaltwingConfig): Promise<void> {
+  const own = path.resolve(config.killSwitchFile);
+  const everyone = userKillFile();
+  const running = registeredProxies();
+  const elsewhere = running.map((r) => r.killSwitchFile).filter((file) => readKillFile(file)?.killedAt !== undefined);
+  // The ones that name others go last, so that a reset that fails halfway can be repeated.
+  const files = [...new Set([...killFilesNamedIn(own), ...killFilesNamedIn(everyone), ...elsewhere, setupKillFile(), own, everyone])]
+    .sort((a, b) => Number(a === everyone) - Number(b === everyone))
+    .filter((file) => fs.existsSync(file));
+  if (files.length === 0) {
+    console.log(`The kill switch is not on (${own})`);
+    return;
+  }
+  const others = running.filter((r) => r.operatorFile !== path.resolve(config.operatorFile));
+  const skipped = files.filter((file) => file !== own && file !== everyone && others.some((r) => r.killSwitchFile === file));
+  const staying = others.filter((r) => files.includes(everyone) || skipped.includes(r.killSwitchFile));
+  const clearing = files.filter((file) => !skipped.includes(file));
+  for (const file of clearing) console.log(`On: ${readKillFile(file)?.reason ?? "no reason given"}  (${file})`);
+  if (staying.length > 0) {
+    console.log(`Stays stopped, because it uses another passcode: ${staying.map((r) => `${r.serverId} (${r.killSwitchFile})`).join(", ")}`);
+  }
+  if (clearing.length === 0) {
+    process.exitCode = 1;
+    return;
+  }
+
+  const operator = new OperatorGate(config.operatorFile);
+  const record = operator.record();
+  if (!record) throw new Error("Set an operator passcode first. Run: haltwing passcode");
+  const oldPasscode = proxiesWithOtherPasscode(operator);
+  if (oldPasscode.length > 0) throw new Error(stillOtherPasscode(oldPasscode));
+  const sign = unlockOperator(record, await ask("Passcode: ", { hidden: true }));
+  if (!sign) throw new Error("Wrong passcode. The kill switch is still on.");
+  const clearedAt = new Date().toISOString();
+  const clearance = { clearedAt, signature: sign(resetMessage(clearedAt)) };
+  for (const file of clearing) clearKillFile(file, clearance);
+  const audit = new AuditLogger(config.auditLogPath, config.workspace, "operator");
+  audit.log("KILLSWITCH_RESET", "ALLOW", { clearedAt });
+  // A running proxy that doesn't accept this turns it back on within a second.
+  if (running.length > 0) await new Promise((r) => setTimeout(r, 1500));
+  const back = clearing.filter((file) => fs.existsSync(file));
+  if (back.length > 0) {
+    throw new Error(`The kill switch is on again (${back.join(", ")}). A running proxy didn't accept this reset, or something else was stopped just now. Quit and reopen your AI apps, then run haltwing reset again.`);
+  }
+  console.log(`Kill switch cleared (${clearing.join(", ")})`);
+  const cap = usedUpCap(config.circuitBreaker, audit);
+  if (cap) console.log(`But ${cap}`);
+}
+
 function describePlan(plan: FilePlan): void {
   console.log(`\n${plan.target.client}  ${plan.target.file}`);
-  if (plan.error) console.log(`  skipped, because it can't be read: ${plan.error}`);
+  if (plan.error) console.log(`  NOT CHANGED, because it can't be read: ${plan.error}`);
   else if (plan.servers.length === 0) console.log("  nothing to change");
   const label = {
     protect: "protect      ",
@@ -107,20 +192,40 @@ function describePlan(plan: FilePlan): void {
   for (const s of plan.servers) {
     const where = s.project ? `  (${s.project})` : "";
     const why = s.state === "remote" ? "  remote server, run it through `haltwing mcp-http`" : "";
-    console.log(`  ${label[s.state]}${s.name}${where}${why}`);
+    const now = s.renamed ? `  gets a name of its own: ${s.renamed.to}` : s.id ? `  as ${s.id}` : "";
+    console.log(`  ${label[s.state]}${s.name}${where}${why}${now}`);
   }
 }
 
 async function runSetup(args: string[]): Promise<void> {
   if (process.platform === "win32") throw new Error("setup supports macOS and Linux for now. On Windows, wrap each server by hand.");
+  const typo = args.slice(1).find((a) => !["--undo", "--yes", "--dry-run"].includes(a));
+  if (typo !== undefined) throw new Error(`setup doesn't know ${typo}. Nothing was changed. It takes --dry-run, --yes and --undo.`);
   const undo = args.includes("--undo");
   const targets = setupTargets();
   if (targets.length === 0) {
     console.log("No Claude Desktop, Claude Code or Cursor config found.");
     return;
   }
-  const plans = planSetup(targets, installedAt(), undo);
+  const plans = planSetup(targets, installedAt(), undo, haltwingHome(), undo ? undefined : readPinHistory(installedAt().config));
   plans.forEach(describePlan);
+  const unread = plans.filter((p) => p.error);
+  /** The last thing said, so that a file that was left out isn't missed. */
+  const sayUnread = () => {
+    if (unread.length === 0) return;
+    process.exitCode = 1;
+    console.error(`\n${undo ? "Haltwing was NOT taken out of" : "NOT protected"}, because ${unread.length === 1 ? "this file" : "these files"} can't be read:`);
+    for (const { target, error } of unread) console.error(`  ${target.file}\n    ${error}`);
+    console.error("It must be plain JSON in UTF-8, without comments or a comma after the last item. Correct it, then run setup again.");
+  };
+  const renamed = plans.flatMap((p) => p.servers).filter((s) => s.renamed);
+  if (renamed.length > 0) {
+    console.log(
+      `\nSome servers shared one name, so one of them could be frozen for having other tools: ${[...new Set(renamed.map((s) => s.renamed!.from))].join(", ")}. ` +
+        "Each gets its own name and pinned tools now. The first time one starts, its tools are compared with the shared ones. " +
+        "A changed tool still freezes it. New and missing tools are accepted, and written to the log.",
+    );
+  }
   const changes = plans.filter((p) => p.after !== p.before);
   const changing = changes.flatMap((p) => p.servers).filter((s) => ["protect", "update", "unprotect"].includes(s.state));
   const count = changing.length;
@@ -128,7 +233,7 @@ async function runSetup(args: string[]): Promise<void> {
   if (!undo && fs.existsSync(installedAt().config)) loadConfig(installedAt().config);
   if (args.includes("--dry-run")) {
     console.log(`\nDry run: nothing was changed. ${count} ${count === 1 ? "server" : "servers"} would be.`);
-    return;
+    return sayUnread();
   }
 
   if (count > 0 && !args.includes("--yes")) {
@@ -140,7 +245,12 @@ async function runSetup(args: string[]): Promise<void> {
     }
   }
 
-  if (!undo) install();
+  if (!undo) {
+    const problem = startProblem(install());
+    if (problem) throw new Error(`Haltwing can't start here, so your servers wouldn't either. No app's settings were changed.\n  ${problem}`);
+    // Before the new names are used, or a server would be pinned again without being compared.
+    new SchemaPinShield(loadConfig(installedAt().config).lockfilePath).copyPins(plans.flatMap((p) => p.pins));
+  }
   let failed = false;
   for (const plan of changes) {
     try {
@@ -162,8 +272,9 @@ async function runSetup(args: string[]): Promise<void> {
     }
   }
   if (count > 0) console.log("\nRestart the apps above to finish." + (undo ? "" : " Approve calls at http://127.0.0.1:8788. To take it all out: haltwing setup --undo"));
-  else console.log("\nNothing needed changing.");
+  else if (unread.length === 0) console.log("\nNothing needed changing.");
   if (failed) process.exitCode = 1;
+  sayUnread();
 }
 
 function runScan(args: string[]): void {
@@ -212,7 +323,8 @@ function runScan(args: string[]): void {
 
 function printReport(r: ScanReport): void {
   console.log(`\n=== HALTWING MCP RISK AUDIT: ${r.source} ===`);
-  console.log(`Grade: ${r.grade} (${r.score}/100) | Servers scanned: ${r.serversScanned} | Findings: ${r.findings.length}`);
+  if (r.grade === null) console.log("No MCP servers in this file, so there is nothing to grade.");
+  else console.log(`Grade: ${r.grade} (${r.score}/100) | Servers scanned: ${r.serversScanned} | Findings: ${r.findings.length}`);
   for (const f of r.findings) {
     console.log(`  [${f.severity.toUpperCase()}] ${f.code} (${oneLine(f.server ?? "global")}): ${oneLine(f.message)}`);
     console.log(`     Fix: ${oneLine(f.remediation)}`);
@@ -239,6 +351,24 @@ async function main(): Promise<void> {
     return;
   }
 
+  // Only Haltwing's own flags count, not the wrapped server's.
+  const own = args.includes("--") ? args.slice(0, args.indexOf("--")) : args;
+  if (own.includes("--help") || own.includes("-h")) {
+    printHelp();
+    return;
+  }
+
+  if (cmd === "--version" || cmd === "-v") {
+    console.log(packageVersion());
+    return;
+  }
+
+  const major = Number.parseInt(process.versions.node, 10);
+  // Stopping everything and taking Haltwing back out must work wherever it once got to.
+  if (major < 20 && cmd !== "kill" && !(cmd === "setup" && args.includes("--undo"))) {
+    throw new Error(`Haltwing needs Node 20 or newer, and this is Node ${process.versions.node}. Nothing was changed. Update Node: https://nodejs.org`);
+  }
+
   if (cmd === "init") {
     const dest = path.resolve(process.cwd(), "haltwing.config.json");
     if (fs.existsSync(dest)) {
@@ -256,55 +386,31 @@ async function main(): Promise<void> {
   if (cmd === "scan") return runScan(args.slice(1));
   if (cmd === "setup") return runSetup(args);
 
-  // Only Haltwing's own flags count, not the wrapped server's.
-  const own = args.includes("--") ? args.slice(0, args.indexOf("--")) : args;
-  let config: HaltwingConfig;
-  try {
-    // An emergency stop only needs to know where the kill switch is, so other mistakes don't matter.
-    config = loadConfig(getFlag(own, "--config") ?? sharedConfig(cmd), { validate: cmd !== "kill" });
-  } catch (err) {
-    if (cmd !== "kill") throw err;
-    throw new Error(
-      `NOT stopped: ${err instanceof Error ? err.message : String(err)}\n` +
-        "Running proxies still know their kill switch file. Create it yourself, for example: touch HALTWING_KILLSWITCH, in the folder of that config.",
-    );
+  const configPath = getFlag(own, "--config") ?? sharedConfig(cmd);
+  if (cmd === "kill") {
+    const reason = args.slice(1).filter((a, i, rest) => a !== "--config" && rest[i - 1] !== "--config").join(" ");
+    return killEverything(configPath, reason || "Manual CLI kill switch engaged");
   }
+  const config = loadConfig(configPath);
   config.agentId = getFlag(own, "--agent") ?? config.agentId;
 
   if (cmd === "passcode") return setPasscode(config.operatorFile);
 
-  if (cmd === "kill") {
-    const reason = args.slice(1).filter((a, i, rest) => a !== "--config" && rest[i - 1] !== "--config").join(" ") || "Manual CLI kill switch engaged";
-    const circuit = new CircuitBreakerShield(config.circuitBreaker, config.killSwitchFile);
-    circuit.engageKillSwitch(reason);
-    if (!fs.existsSync(config.killSwitchFile)) throw new Error("The kill switch could not be saved, so running proxies were NOT stopped.");
-    console.log(`KILL SWITCH ENGAGED: ${config.killSwitchFile} (${reason})`);
-    return;
-  }
-
-  if (cmd === "reset") {
-    const operator = new OperatorGate(config.operatorFile);
-    const circuit = new CircuitBreakerShield(config.circuitBreaker, config.killSwitchFile, operator);
-    if (!circuit.isKillSwitchEngaged()) {
-      console.log(`The kill switch is not on (${config.killSwitchFile})`);
-      return;
-    }
-    const record = operator.record();
-    if (!record) throw new Error("Set an operator passcode first. Run: haltwing passcode");
-    const sign = unlockOperator(record, await ask("Passcode: ", { hidden: true }));
-    if (!sign) throw new Error("Wrong passcode. The kill switch is still on.");
-    const clearedAt = new Date().toISOString();
-    circuit.resetKillSwitch({ clearedAt, signature: sign(resetMessage(clearedAt)) });
-    new AuditLogger(config.auditLogPath, config.workspace, "operator").log("KILLSWITCH_RESET", "ALLOW", { clearedAt });
-    console.log(`Kill switch cleared (${config.killSwitchFile})`);
-    return;
-  }
+  if (cmd === "reset") return resetEverything(config);
 
   if (cmd === "unpin") {
-    const serverId = args[1]?.startsWith("--") ? undefined : args[1];
+    const typo = args.slice(1).find((a) => a.startsWith("-") && a !== "--config" && a !== "--agent");
+    if (typo) throw new Error(`unpin doesn't know ${typo}. Nothing was changed.`);
+    const serverId = args.slice(1).find((a, i, rest) => !a.startsWith("--") && !["--config", "--agent"].includes(rest[i - 1]));
+    if (serverId === "") throw new Error("That server name is empty. Nothing was changed.");
     const pin = new SchemaPinShield(config.lockfilePath);
+    const known = pin.names();
+    if (serverId && !known.includes(serverId)) {
+      throw new Error(`No server is pinned as "${serverId}". Nothing was changed. ${known.length > 0 ? `Pinned are: ${known.join(", ")}` : "Nothing is pinned yet."}`);
+    }
     pin.resetServer(serverId);
     console.log(serverId ? `Unpinned server "${serverId}"` : "Cleared all pinned MCP schemas");
+    console.log("Restart the AI app to pin the tools it has now.");
     return;
   }
 
@@ -331,6 +437,7 @@ async function main(): Promise<void> {
     const port = Number(getFlag(args, "--port") ?? "8789");
     const serverId = getFlag(args, "--name") ?? new URL(upstream).hostname;
     const enableAirlockUi = !args.includes("--no-ui");
+    registerRunning({ serverId, killSwitchFile: config.killSwitchFile, operatorFile: config.operatorFile });
     const handle = await startMcpHttpProxy({
       serverId,
       port,
@@ -347,9 +454,11 @@ async function main(): Promise<void> {
     const upstream = getFlag(args, "--upstream") ?? "https://api.openai.com";
     const port = Number(getFlag(args, "--port") ?? "8787");
     const enableAirlockUi = !args.includes("--no-ui");
+    registerRunning({ serverId: "llm-proxy", killSwitchFile: config.killSwitchFile, operatorFile: config.operatorFile });
     const handle = await startLlmHttpProxy({ port, upstreamBaseUrl: upstream, config, enableAirlockUi });
     console.log(`HALTWING LLM Proxy listening on ${handle.url} -> ${upstream}`);
     if (handle.uiUrl) console.log(`Airlock dashboard live at ${handle.uiUrl}`);
+    console.log(`Settings: ${configPath ?? (fs.existsSync("haltwing.config.json") ? path.resolve("haltwing.config.json") : "the defaults")}`);
     console.log(
       `Caps: $${config.circuitBreaker.maxSpendUsdPerHour}/hr | $${config.circuitBreaker.maxSpendUsdPerDay}/day | max ${config.circuitBreaker.maxErrorsInWindow} errors/${config.circuitBreaker.windowMs / 1000}s`,
     );
@@ -367,6 +476,7 @@ async function main(): Promise<void> {
     const serverId = getFlag(args.slice(0, sep), "--name") ?? path.basename(targetCmd);
     const enableAirlockUi = !args.slice(0, sep).includes("--no-ui");
 
+    registerRunning({ serverId, killSwitchFile: config.killSwitchFile, operatorFile: config.operatorFile });
     const proxy = new McpStdioProxy({
       serverId,
       command: targetCmd,

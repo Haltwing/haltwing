@@ -1,4 +1,5 @@
 // The HTTP proxies: what they let through, what they refuse, and what they survive.
+import "./home.js";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -171,10 +172,10 @@ test("LLM spend: streams are counted, reading is free, running requests count, a
   other.circuitBreaker = { ...config.circuitBreaker, maxSpendUsdPerHour: 1 };
   const busy = await llm(t, url, other);
   const big = (n: number) => post(`${busy.url}/v1/messages`, { model: "claude-sonnet-4", wait: "x".repeat(900_000), n });
-  const running = [big(1)];
-  await new Promise((r) => setTimeout(r, 100));
-  const statuses = await Promise.all([big(2), big(3)].map((p) => p.then((r) => r.status, String)).map((p) => Promise.race([p, new Promise((r) => setTimeout(r, 300, "running"))])));
-  assert.equal(statuses[0] === 402 || statuses[1] === 402, true, `three at once would pass the cap: ${statuses}`);
+  const running = [1, 2, 3].map(big);
+  await new Promise((r) => setTimeout(r, 400));
+  assert.equal(busy.circuit.getStats().totalAllowed, 1, "three at once would pass the cap, so two wait");
+  assert.equal(busy.circuit.getStats().totalBlocked, 0);
   release();
   await Promise.all(running);
 });

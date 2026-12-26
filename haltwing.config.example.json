@@ -9,8 +9,8 @@
   "approvalTimeoutMs": 60000,
   "slackWebhookUrl": "",
   "circuitBreaker": {
-    "maxSpendUsdPerHour": 10.0,
-    "maxSpendUsdPerDay": 50.0,
+    "maxSpendUsdPerHour": 10,
+    "maxSpendUsdPerDay": 50,
     "maxIdenticalCallsInWindow": 5,
     "maxErrorsInWindow": 6,
     "windowMs": 60000
@@ -19,9 +19,17 @@
     {
       "id": "block-destructive-sql",
       "action": "require_approval",
-      "description": "Hold destructive SQL commands (DROP, TRUNCATE, ALTER, unbounded DELETE) at the Airlock",
+      "description": "Hold destructive SQL (DROP, TRUNCATE, ALTER, unbounded DELETE) at the Airlock",
       "toolPattern": ".*",
-      "argPattern": "\\b(DROP\\s+(TABLE|DATABASE|SCHEMA)|TRUNCATE\\s+TABLE|ALTER\\s+TABLE|DELETE\\s+FROM\\s+[\\w.\"`]+\\s*(;|$))",
+      "argPattern": "(\\b(DROP(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}(TABLE|DATABASE|SCHEMA)|(TRUNCATE|ALTER)(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}TABLE|DELETE(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}FROM(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}[\\w.\"\\x60\\[\\]]{1,200}((?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){0,20}(;|$)|(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){21})|(DROP|TRUNCATE|ALTER|DELETE|DELETE(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}FROM)(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){21})|\"sql\"\\s*:\\s*\"\\s*TRUNCATE(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}[\\w.\"\\x60\\[\\]]{1,200})",
+      "severity": "critical"
+    },
+    {
+      "id": "approve-sql-truncate",
+      "action": "require_approval",
+      "description": "Hold TRUNCATE without the word TABLE, in tools that run SQL",
+      "toolPattern": "^(?!.*(search|docs)).*(sql|quer|exec|migrat|db|database|statement)",
+      "argPattern": "(^|;|\\*/|\\n)[^\\S\\n]*TRUNCATE((?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){21}|(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}(ONLY(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20})?[\\w.\"\\x60\\[\\]]{1,200}(\\s*\\*)?(\\s*,\\s*(ONLY(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20})?[\\w.\"\\x60\\[\\]]{1,200}(\\s*\\*)?){0,50}((?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}(RESTART|CONTINUE)(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}IDENTITY)?((?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}(CASCADE|RESTRICT))?((?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){0,20}(;|$)|(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){21}))",
       "severity": "critical"
     },
     {
@@ -29,21 +37,29 @@
       "action": "deny",
       "description": "Hard-block destructive shell wipe commands",
       "toolPattern": ".*",
-      "argPattern": "(rm\\s+-rf\\s+/|mkfs\\.|dd\\s+if=|:\\(\\)\\{\\s*:\\|:\\&\\s*\\};:)",
+      "argPattern": "(\\bg?rm\\s+(?=(-\\S{0,100}\\s+){0,20}-([a-z]{0,20}r|-recursive))(?=(-\\S{0,100}\\s+){0,20}-([a-z]{0,20}f|-force))(-\\S{0,100}\\s+){0,20}[\"'\\\\]{0,3}(/|(~|\\$HOME(?!\\w)|\\$\\{HOME\\})[\"'\\\\]{0,3}(/[\"'\\\\]{0,3}[.*]{0,3})?[\"'\\\\]{0,3}(?=[\\s;&|)]|$))|mkfs\\.|dd\\s+if=|:\\(\\)\\{\\s*:\\|:\\&\\s*\\};:)",
       "severity": "critical"
     },
     {
       "id": "block-secret-exfil",
       "action": "deny",
-      "description": "Hard-block direct reads of private SSH keys or .env secrets",
+      "description": "Hard-block reading or writing private SSH keys, AWS credentials or .env files",
       "toolPattern": ".*",
-      "argPattern": "(\\.ssh/id_(rsa|ed25519)|\\.aws/credentials|\\.env(\\.local|\\.production)?\\b)",
+      "argPattern": "(\\.ssh[\"']?[/\\\\]{1,4}(?!(config|known_hosts|known_hosts\\.old|[\\w.*-]{0,100}\\.pub)(?![\\w./\\\\-]))[\\w*?{[]|\\.ssh(?![\\w.-])[^\\n]{0,200}\\bid_(rsa|dsa|ecdsa|ed25519)(_sk)?(?![\\w-]|\\.pub)|\\.aws/credentials|^(\\S*|([a-z]:|~|\\.{1,2}|file://)?[/\\\\][^\\n]*)(?<!(^|[^/\\\\\\w])(process\\??|import\\.meta|deno|bun|ctx|context|this|self|globalthis|window|[ce]))\\.env(?![a-z0-9])(?!([._-]{1,3}[a-z0-9]{1,30}){0,3}[._-]{1,3}(example|sample|template|dist)(?![a-z0-9_-]))[\\w./\\\\-]{0,100}\\s{0,10}$|\"(cmd|command|commands|script|args|argv|shell|exec|run|bash)\"\\s*:\\s*(\\[[^\\]]{0,1000})?\"([^\"\\\\]|\\\\.){0,10000}(?<!(^|[^/\\\\\\w])(process\\??|import\\.meta|deno|bun|ctx|context|this|self|globalthis|window|[ce]))\\.env(?![a-z0-9])(?!([._-]{1,3}[a-z0-9]{1,30}){0,3}[._-]{1,3}(example|sample|template|dist)(?![a-z0-9_-])))",
       "severity": "critical"
+    },
+    {
+      "id": "approve-env-mention",
+      "action": "require_approval",
+      "description": "Require human approval when text mentions a .env file, in case it is a way to read it",
+      "toolPattern": ".*",
+      "argPattern": "((?<![\\w?])\\.env(?![a-z0-9])(?!([._-]{1,3}[a-z0-9]{1,30}){0,3}[._-]{1,3}(example|sample|template|dist)(?![a-z0-9_-]))|[/\\\\][\\w.-]{0,100}\\.env(?![a-z0-9])(?!([._-]{1,3}[a-z0-9]{1,30}){0,3}[._-]{1,3}(example|sample|template|dist)(?![a-z0-9_-]))|(?<!(^|[^/\\\\\\w])(process\\??|import\\.meta|deno|bun))\\.env(?![a-z0-9])(?!([._-]{1,3}[a-z0-9]{1,30}){0,3}[._-]{1,3}(example|sample|template|dist)(?![a-z0-9_-]))(?!\\??\\.(?!(local|prod|production|dev|development|stag|stage|staging|test|bak|backup|old|orig|save|copy|enc)(?![a-z]))[a-z_$]|\\??\\.?\\[))",
+      "severity": "medium"
     },
     {
       "id": "approve-money-movement",
       "action": "require_approval",
-      "description": "Require human approval for Stripe refunds, payouts, transfers, or billing changes",
+      "description": "Require human approval for refunds, payouts, transfers, or billing mutations",
       "toolPattern": "(stripe|refund|payout|transfer|charge|invoice)",
       "severity": "high"
     },

@@ -1,7 +1,7 @@
 {
   "name": "haltwing",
-  "version": "0.2.0",
-  "description": "Zero-dependency local MCP & AI-agent firewall: anti-rug-pull schema pinning, hard spend/429 kill-switch, and 1-tap Slack/web approval airlock.",
+  "version": "0.2.1",
+  "description": "Zero-dependency local MCP & AI-agent firewall: anti-rug-pull schema pinning, spend caps with a kill switch, and 1-tap Slack/web approval airlock.",
   "type": "module",
   "bin": {
     "haltwing": "dist/src/cli.js"

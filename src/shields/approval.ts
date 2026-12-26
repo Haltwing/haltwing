@@ -1,12 +1,27 @@
 import crypto from "node:crypto";
 import type { ApprovalStatus, PendingApproval, RuleSeverity } from "../types.js";
+import { cutText, showHidden } from "./policy.js";
 import { TelegramApprovalBridge } from "./telegram.js";
 
 interface Waiter {
   approval: PendingApproval;
+  /** Every argument, without a cut. Kept out of the approval, because it can be long and is seldom asked for. */
+  wholeCall: string;
   resolve: (status: ApprovalStatus) => void;
   timer: NodeJS.Timeout;
   expiresAtMs: number;
+}
+
+/** Slack reads these characters as formatting, links and mentions. */
+const plain = (text: string) =>
+  showHidden(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/`/g, "\u02CB");
+
+/** Slack refuses a card with a longer block, and escaping makes a text longer. */
+function forSlack(text: string, max: number): string {
+  for (let keep = max; ; keep = Math.floor(keep / 2)) {
+    const escaped = plain(cutText(text, keep));
+    if (escaped.length <= max + 60) return escaped;
+  }
 }
 
 const warn = (msg: string) => void process.stderr.write(`[haltwing] ${msg}\n`);
@@ -69,6 +84,11 @@ export class ApprovalAirlock {
     return this.waiters.has(id) || this.history.some((a) => a.id === id);
   }
 
+  /** What a held call would do, with only the secrets left out. */
+  public wholeCall(id: string): string | undefined {
+    return this.waiters.get(id)?.wholeCall;
+  }
+
   /**
    * A decision from a chat, whose sender was already checked. A kill always counts, even for a
    * call that is over or held by another proxy: whoever pressed it wants everything to stop.
@@ -76,7 +96,8 @@ export class ApprovalAirlock {
   public decideFromChat(id: string, decision: "approved" | "denied" | "killed", decidedBy: string): "applied" | "refused" | "unknown" {
     if (this.decide(id, decision, decidedBy)) return "applied";
     if (decision === "killed") {
-      if (!this.isKilled()) this.kill(`Killed by ${decidedBy}`);
+      // Also if this proxy is stopped already, because a cap that tripped here didn't stop the others.
+      this.kill(`Killed by ${decidedBy}`);
       return "applied";
     }
     return this.knows(id) ? "refused" : "unknown";
@@ -91,10 +112,11 @@ export class ApprovalAirlock {
     ruleId: string;
     ruleDescription: string;
     severity: RuleSeverity;
+    wholeCall?: string;
     /** Aborted when whoever made the call stops waiting for it. */
     signal?: AbortSignal;
   }): Promise<{ approval: PendingApproval; decision: ApprovalStatus }> {
-    const { signal, ...call } = params;
+    const { signal, wholeCall = params.redactedArgs, ...call } = params;
     const id = `apr_${crypto.randomBytes(6).toString("hex")}`;
     const now = Date.now();
     const approval: PendingApproval = {
@@ -107,7 +129,7 @@ export class ApprovalAirlock {
 
     const decisionPromise = new Promise<ApprovalStatus>((resolve) => {
       const timer = setTimeout(() => this.expire(id), this.timeoutMs);
-      this.waiters.set(id, { approval, resolve, timer, expiresAtMs: now + this.timeoutMs });
+      this.waiters.set(id, { approval, wholeCall, resolve, timer, expiresAtMs: now + this.timeoutMs });
     });
     const onAbort = () => void this.settle(id, "denied", "system:client-gone");
     if (signal?.aborted) onAbort();
@@ -203,7 +225,7 @@ export class ApprovalAirlock {
         signal: AbortSignal.timeout(10_000),
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          text: `[HALTWING AIRLOCK] ${approval.severity.toUpperCase()}: Agent "${approval.agentId}" paused on ${approval.toolName}`,
+          text: `[HALTWING AIRLOCK] ${approval.severity.toUpperCase()}: Agent "${forSlack(approval.agentId, 200)}" paused on ${forSlack(approval.toolName, 200)}`,
           blocks: [
             {
               type: "header",
@@ -215,9 +237,9 @@ export class ApprovalAirlock {
             {
               type: "section",
               fields: [
-                { type: "mrkdwn", text: `*Agent:*\n\`${approval.agentId}\`` },
-                { type: "mrkdwn", text: `*Tool:*\n\`${approval.toolName}\`` },
-                { type: "mrkdwn", text: `*Rule:*\n${approval.ruleDescription}` },
+                { type: "mrkdwn", text: `*Agent:*\n\`${forSlack(approval.agentId, 200)}\`` },
+                { type: "mrkdwn", text: `*Tool:*\n\`${forSlack(approval.toolName, 200)}\`` },
+                { type: "mrkdwn", text: `*Rule:*\n${forSlack(approval.ruleDescription, 500)}` },
                 { type: "mrkdwn", text: `*Airlock UI:*\n${this.airlockBaseUrl}` },
               ],
             },
@@ -225,7 +247,7 @@ export class ApprovalAirlock {
               type: "section",
               text: {
                 type: "mrkdwn",
-                text: `*Redacted Arguments:*\n\`\`\`\n${approval.redactedArgs.slice(0, 600)}\n\`\`\``,
+                text: `*What it wants to do:*\n\`\`\`\n${forSlack(approval.redactedArgs, 2500)}\n\`\`\``,
               },
             },
             {

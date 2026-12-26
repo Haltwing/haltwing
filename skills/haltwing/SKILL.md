@@ -42,6 +42,7 @@ The error text says why. Don't retry the same call and don't look for another wa
 | `HALTWING DENIED` | A rule forbids this outright. Tell the user which rule, it is named in brackets. |
 | `HALTWING AIRLOCK` | The user said no, or nobody answered in time. Tell them what you wanted to do and why. They approve at http://127.0.0.1:8788, and you may ask again once they say they are there. |
 | `HALTWING BLOCKED` or `HALTWING ANTI-RUG-PULL LOCK` | The server changed its tools. Stop using it. The user compares the change and decides whether to unpin it. |
-| `HALTWING CIRCUIT OPEN` | The kill switch, a spending cap or loop detection stopped you. Stop, and explain what you were repeating. Only the user can reset it. |
+| `HALTWING BLOCKED: The same call ... was repeated too often` | Only that call is refused, for about a minute. Do something else, and don't retry it. |
+| `HALTWING CIRCUIT OPEN` | A person, a spending cap or an error storm stopped everything. Stop, and say so. Only the user can reset it, with `npx haltwing reset`. If a cap is still used up, `reset` says which setting to raise. |
 
 To stop every agent at once, for example when something looks wrong: `npx -y haltwing kill "<reason>"`. Anyone may stop. Only the user may restart.

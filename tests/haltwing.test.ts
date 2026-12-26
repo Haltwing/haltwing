@@ -1,3 +1,4 @@
+import "./home.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
@@ -190,7 +191,7 @@ test("End-to-End MCP Proxy: holds DROP TABLE at Airlock and releases only on das
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("End-to-End LLM HTTP Proxy: severs connection with HTTP 402 after 429 retry storm", async () => {
+test("End-to-End LLM HTTP Proxy: stops asking after a 429 retry storm", async () => {
   const dir = makeTmpDir("haltwing-test-llm-");
   let hits = 0;
   const mockUpstream = http.createServer((_req, res) => {
@@ -239,7 +240,8 @@ test("End-to-End LLM HTTP Proxy: severs connection with HTTP 402 after 429 retry
 
   assert.equal(r1.status, 429);
   assert.equal(r2.status, 429);
-  assert.equal(r3.status, 402); // Hard circuit cutoff
+  assert.equal(r3.status, 503); // Paused, and says for how long
+  assert.ok(Number(r3.headers.get("retry-after")) > 50);
   assert.equal(hits, 2); // 3rd request never reached upstream!
 
   await proxy.close();

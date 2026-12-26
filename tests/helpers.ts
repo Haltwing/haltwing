@@ -5,6 +5,7 @@ import path from "node:path";
 import type { TestContext } from "node:test";
 import { DEFAULT_CONFIG } from "../src/config.js";
 import { McpStdioProxy } from "../src/proxy/mcp-stdio.js";
+import { setupKillFile, userKillFile } from "../src/shields/running.js";
 import type { HaltwingConfig, JsonRpcRequest, JsonRpcResponse } from "../src/types.js";
 
 /** A config whose files all live in a folder of their own. */
@@ -13,6 +14,8 @@ export function setup(t: TestContext, overrides: Partial<HaltwingConfig> = {}): 
   t.after(() => {
     fs.chmodSync(dir, 0o700);
     fs.rmSync(dir, { recursive: true, force: true });
+    // A kill by a person stops everything of this user, so also the tests that follow.
+    for (const file of [userKillFile(), setupKillFile()]) fs.rmSync(file, { force: true });
   });
   const config = {
     ...structuredClone(DEFAULT_CONFIG),

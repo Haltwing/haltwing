@@ -1,4 +1,5 @@
 import type { PendingApproval } from "../types.js";
+import { cutText, showHidden } from "./policy.js";
 
 export interface TelegramBridgeOptions {
   botToken: string;
@@ -23,6 +24,8 @@ const TIMEOUT_MS = 10_000;
 /** How long an answer for another proxy stays in the shared inbox before anyone may clear it. */
 const FOREIGN_MS = 30_000;
 
+/** One message holds 4096 characters, and Telegram refuses a longer one. */
+const short = (text: string) => showHidden(cutText(text, 250));
 const pause = (ms: number) => new Promise<void>((r) => setTimeout(r, ms).unref());
 const warn = (msg: string) => void process.stderr.write(`[haltwing] ${msg}\n`);
 
@@ -57,13 +60,12 @@ export class TelegramApprovalBridge {
     this.ensurePolling();
     const text = [
       `HALTWING AIRLOCK [${approval.severity.toUpperCase()}]`,
-      `Agent: ${approval.agentId}`,
-      `Server: ${approval.serverId}`,
-      `Tool: ${approval.toolName}`,
-      `Rule: ${approval.ruleDescription}`,
+      `Agent: ${short(approval.agentId)}`,
+      `Server: ${short(approval.serverId)}`,
+      `Tool: ${short(approval.toolName)}`,
+      `Rule: ${short(approval.ruleDescription)}`,
       "",
-      `Args (redacted):`,
-      approval.redactedArgs.slice(0, 700),
+      cutText(approval.redactedArgs, 2500),
     ].join("\n");
 
     try {

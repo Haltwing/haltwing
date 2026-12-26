@@ -1,4 +1,5 @@
 // Regression tests for bugs found by driving the real proxies from the web console.
+import "./home.js";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
@@ -15,6 +16,7 @@ import { startLlmHttpProxy } from "../src/proxy/llm-http.js";
 import { startMcpHttpProxy } from "../src/proxy/mcp-http.js";
 import { McpStdioProxy } from "../src/proxy/mcp-stdio.js";
 import { CircuitBreakerShield } from "../src/shields/circuit-breaker.js";
+import { setupKillFile, userKillFile } from "../src/shields/running.js";
 import { SchemaPinShield } from "../src/shields/schema-pin.js";
 import { HALTWING_ERROR_CODES, type HaltwingConfig, type JsonRpcResponse } from "../src/types.js";
 
@@ -25,7 +27,10 @@ const DROP = { jsonrpc: "2.0" as const, id: 1, method: "tools/call", params: { n
 
 function setup(t: TestContext, overrides: Partial<HaltwingConfig> = {}): { dir: string; config: HaltwingConfig } {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "haltwing-hard-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  t.after(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+    for (const file of [userKillFile(), setupKillFile()]) fs.rmSync(file, { force: true });
+  });
   const config = {
     ...structuredClone(DEFAULT_CONFIG),
     lockfilePath: path.join(dir, "lock.json"),

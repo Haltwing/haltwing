@@ -1,4 +1,5 @@
 // Who may approve a call or lift the kill switch, and how proxies share one Airlock.
+import "./home.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";

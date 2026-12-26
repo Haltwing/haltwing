@@ -1,4 +1,5 @@
 // `haltwing setup` edits people's own config files, so these run the real CLI in a throwaway home folder.
+import "./home.js";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -65,8 +66,7 @@ test("setup protects every local server, and undo puts each file back exactly", 
   assert.deepEqual(code.mcpServers.web, { type: "http", url: "https://x.example/mcp" });
   const entries = [desktop.mcpServers.github, cursor.mcpServers.github, code.mcpServers.github, code.projects["/p/one"].mcpServers.db, code.projects["/p/two"].mcpServers.db];
   const id = (e: { args: string[] }) => e.args[e.args.indexOf("--name") + 1];
-  assert.equal(id(entries[0]), id(entries[1]), "the same server in two apps shares its pinned tools");
-  assert.equal(new Set(entries.map(id)).size, 4, "different servers never do");
+  assert.equal(new Set(entries.map(id)).size, 5, "each has its own pinned tools, even the same server in two apps");
   for (const e of entries) {
     assert.ok(splitWrapped(e.command, e.args));
     assert.ok(fs.existsSync(e.args[0]), "runs from the installed copy");
@@ -107,6 +107,7 @@ test("after an upgrade, setup moves servers to the new version, and changes noth
   assert.equal(fs.readFileSync(file, "utf8"), current, "the same entry, running the new version");
 
   fs.writeFileSync(file, at("999.0.0"));
+  write(".haltwing/runtime/999.0.0/dist/src/cli.js", "");
   assert.match(run("setup", "--yes").out, /protected\s+db/);
   assert.equal(fs.readFileSync(file, "utf8"), at("999.0.0"), "an old copy of the tool doesn't move them back");
   fs.writeFileSync(file, at("0.0.9"));

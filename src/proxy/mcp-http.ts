@@ -3,7 +3,7 @@ import type { HaltwingConfig, JsonRpcRequest, JsonRpcResponse } from "../types.j
 import { duplicateKey } from "../util/json.js";
 import { formatEvent, SseReader } from "../util/sse.js";
 import { startAirlockServer, type AirlockServerHandle } from "./airlock-ui.js";
-import { askedBy, Guard, rpcError, type Asked } from "./guard.js";
+import { askedBy, Guard, isServerFailure, rpcError, type Asked } from "./guard.js";
 import {
   closeServer, listenOnPort, parseClientMessage, readRequest, rejectForeignOrigin, safely, sendJson,
 } from "./local-http.js";
@@ -103,11 +103,11 @@ export async function startMcpHttpProxy(options: {
         body: Buffer.from(rawBody.toString("utf8")),
         signal: hungUp,
       });
-      if (upstream.status === 429 || upstream.status >= 500) circuit.recordError(upstream.status);
+      if (isServerFailure(upstream.status)) guard.serverFailed(`HTTP ${upstream.status}`);
       await relay(req, res, upstream, rpc);
     } catch (err) {
       if (hungUp.aborted) return;
-      circuit.recordError("NETWORK_ERROR");
+      guard.serverFailed("no connection");
       if (res.headersSent) return void res.destroy();
       sendJson(res, 502, rpcError(id, -32603, `HALTWING UPSTREAM ERROR: ${err instanceof Error ? err.message : String(err)}`));
     }
@@ -213,6 +213,7 @@ export async function startMcpHttpProxy(options: {
     }
   }
 
+  const stopWatching = circuit.watch();
   return {
     server,
     url: `http://127.0.0.1:${actualPort}`,
@@ -223,6 +224,7 @@ export async function startMcpHttpProxy(options: {
     policy: guard.policy,
     airlock,
     close: async () => {
+      stopWatching();
       airlock.stop();
       if (uiHandle) await uiHandle.close();
       await closeServer(server);

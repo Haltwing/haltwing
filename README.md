@@ -10,9 +10,9 @@ Stop destructive tool calls (`DROP TABLE`, rogue Stripe refunds, `.env` exfiltra
 1. **Anti-Rug-Pull MCP Schema Pinning**
    - Intercepts MCP `tools/list` responses over both `stdio` and Streamable HTTP/SSE and writes canonical SHA-256 tool hashes to `haltwing.lock.json`.
    - If a third-party MCP server silently mutates a tool description or injects hidden prompt instructions later, Haltwing **freezes the server immediately** and writes the exact change to the audit log.
-2. **Hard-Stop Spend & `429` Loop Circuit Breaker**
-   - Drop-in OpenAI/Anthropic HTTP proxy + MCP identical-call loop detector.
-   - Enforces real-time hourly/daily USD caps, cuts off infinite `429` retry storms with HTTP `402`, and supports a global instant `haltwing kill` switch.
+2. **Spend Cap & `429` Loop Circuit Breaker**
+   - Drop-in OpenAI/Anthropic HTTP proxy + MCP identical-call loop detector, which refuses only the repeated call.
+   - Enforces real-time hourly/daily USD caps, also when many requests are sent at once (one last request can go past a cap), pauses on `429` retry storms and stops everything if they go on, and supports a global instant `haltwing kill` switch.
 3. **Fail-Closed Human Airlock (Web Console + Telegram + Slack)**
    - Holds high-risk tool calls (`DROP TABLE`, `DELETE FROM`, Stripe refunds, bulk emails) open until a human clicks **`[APPROVE ONCE]`**, **`[DENY]`**, or **`[KILL AGENT]`**.
    - **Telegram 1-tap phone approvals** work via outbound polling (zero ngrok/port forwarding needed), with strict chat-ID authorization.
@@ -46,7 +46,7 @@ npx haltwing mcp-http --name remote-crm --upstream https://remote-mcp.example.co
 # Run the drop-in OpenAI / Anthropic spend & 429 loop proxy
 npx haltwing llm-proxy --upstream https://api.openai.com --port 8787
 
-# Stop every agent. Lifting it again asks for your passcode.
+# Stop every agent, from any folder. Lifting it again asks for your passcode.
 npx haltwing kill "Investigating rogue loop"
 npx haltwing reset
 
@@ -54,9 +54,9 @@ npx haltwing reset
 npx haltwing verify-audit
 ```
 
-### Upgrading from 0.1.0
+### Upgrading
 
-0.2.0 is a security release. If you ran `setup`, run `npx haltwing@latest setup` and restart your apps. Until then they keep running the old version. What else may change is in the [changelog](https://github.com/Haltwing/haltwing/blob/main/CHANGELOG.md).
+0.2.0 and 0.2.1 fix security problems. If you ran `setup`, run `npx haltwing@latest setup` and restart your apps. Until then they keep running the old version. What else may change is in the [changelog](https://github.com/Haltwing/haltwing/blob/main/CHANGELOG.md).
 
 ### Enable 1-Tap Phone Approvals via Telegram (Zero Port Forwarding)
 
@@ -119,7 +119,7 @@ npm run demo:droptable
 # Demo 2 (Interactive Browser UI): Click [DENY] or [KILL AGENT] at http://127.0.0.1:8788 ([APPROVE] needs `haltwing passcode` first)
 node dist/examples/demo-drop-table.js --interactive
 
-# Demo 3: Agent enters an infinite 429 retry storm -> Circuit breaker cuts it off with HTTP 402
+# Demo 3: Agent enters an infinite 429 retry storm -> Haltwing stops sending its calls
 npm run demo:429
 ```
 

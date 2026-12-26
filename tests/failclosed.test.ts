@@ -1,4 +1,5 @@
 // When something goes wrong, a risky call or a changed tool must not get through because of it.
+import "./home.js";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -223,7 +224,8 @@ test("commands say what is wrong instead of crashing", (t) => {
   }
   fs.writeFileSync(path.join(dir, "bad.json"), "{");
   const kill = cli(["kill", "--config", path.join(dir, "bad.json")], dir);
-  assert.deepEqual([kill.status, kill.stderr.startsWith("NOT stopped")], [1, true]);
+  assert.deepEqual([kill.status, /bad\.json can't be read/.test(kill.stderr)], [0, true], "says so, and stops everything all the same");
+  assert.ok(fs.existsSync(path.join(dir, "HALTWING_KILLSWITCH")));
   fs.writeFileSync(path.join(dir, "bad.json"), JSON.stringify({ killSwitchFile: config.killSwitchFile, rules: "oops" }));
   assert.equal(cli(["kill", "--config", path.join(dir, "bad.json")], dir).status, 0, "a kill works despite other mistakes");
   assert.ok(fs.existsSync(config.killSwitchFile));

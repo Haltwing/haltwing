@@ -3,6 +3,35 @@ import path from "node:path";
 import { haltwingHome } from "./shields/operator.js";
 import type { HaltwingConfig } from "./types.js";
 
+// The website carries a copy of these patterns, and haltwing.config.example.json the finished rules. Change all three together.
+const r = String.raw;
+// A run of white space, or a comment. Every length below is limited, so that a hostile text can't make matching slow.
+const BLANK = r`(?:\s+(?!\s)|/\*(?:[^*]|\*(?!/)){0,500}\*/|--[^\n]{0,500}\n)`;
+const GAP = r`${BLANK}{1,20}`;
+// Nobody needs more comments than that in one place, so they count as an attempt to hide what follows.
+const TOO_MANY = r`${BLANK}{21}`;
+const STATEMENT_END = r`(${BLANK}{0,20}(;|$)|${TOO_MANY})`;
+const NAME = r`[\w."\x60\[\]]{1,200}`;
+const DESTRUCTIVE_SQL = r`(\b(DROP${GAP}(TABLE|DATABASE|SCHEMA)|(TRUNCATE|ALTER)${GAP}TABLE|DELETE${GAP}FROM${GAP}${NAME}${STATEMENT_END}|(DROP|TRUNCATE|ALTER|DELETE|DELETE${GAP}FROM)${TOO_MANY})|"sql"\s*:\s*"\s*TRUNCATE${GAP}${NAME})`;
+// Without the word TABLE it could be plain English, so this one is only for tools that run SQL, and for a whole statement.
+const SQL_TOOL = r`^(?!.*(search|docs)).*(sql|quer|exec|migrat|db|database|statement)`;
+const TABLES = r`(ONLY${GAP})?${NAME}(\s*\*)?(\s*,\s*(ONLY${GAP})?${NAME}(\s*\*)?){0,50}`;
+const TRUNCATE = r`(^|;|\*/|\n)[^\S\n]*TRUNCATE(${TOO_MANY}|${GAP}${TABLES}(${GAP}(RESTART|CONTINUE)${GAP}IDENTITY)?(${GAP}(CASCADE|RESTRICT))?${STATEMENT_END})`;
+const FLAGS = r`(-\S{0,100}\s+){0,20}`;
+// The home folder itself, or everything in it. A folder in it is fine.
+const HOME = r`(~|\$HOME(?!\w)|\$\{HOME\})["'\\]{0,3}(/["'\\]{0,3}[.*]{0,3})?["'\\]{0,3}(?=[\s;&|)]|$)`;
+const SHELL_WIPE = r`(\bg?rm\s+(?=${FLAGS}-([a-z]{0,20}r|-recursive))(?=${FLAGS}-([a-z]{0,20}f|-force))${FLAGS}["'\\]{0,3}(/|${HOME})|mkfs\.|dd\s+if=|:\(\)\{\s*:\|:\&\s*\};:)`;
+// `.env`, `.env.local` and so on, but not `.env.example`.
+const ENV_FILE = r`\.env(?![a-z0-9])(?!([._-]{1,3}[a-z0-9]{1,30}){0,3}[._-]{1,3}(example|sample|template|dist)(?![a-z0-9_-]))`;
+// `process.env` in code isn't a file. The names in MAYBE_CODE can be either, so a person decides.
+const IN_CODE = r`(^|[^/\\\w])(process\??|import\.meta|deno|bun)`;
+const MAYBE_CODE = r`(^|[^/\\\w])(process\??|import\.meta|deno|bun|ctx|context|this|self|globalthis|window|[ce])`;
+const READS_FIELD = r`\??\.(?!(local|prod|production|dev|development|stag|stage|staging|test|bak|backup|old|orig|save|copy|enc)(?![a-z]))[a-z_$]|\??\.?\[`;
+// Any file in .ssh is a key, except the ones that are known not to be.
+const SSH_KEY = r`\.ssh["']?[/\\]{1,4}(?!(config|known_hosts|known_hosts\.old|[\w.*-]{0,100}\.pub)(?![\w./\\-]))[\w*?{[]|\.ssh(?![\w.-])[^\n]{0,200}\bid_(rsa|dsa|ecdsa|ed25519)(_sk)?(?![\w-]|\.pub)`;
+const SECRET_FILE = r`(${SSH_KEY}|\.aws/credentials|^(\S*|([a-z]:|~|\.{1,2}|file://)?[/\\][^\n]*)(?<!${MAYBE_CODE})${ENV_FILE}[\w./\\-]{0,100}\s{0,10}$|"(cmd|command|commands|script|args|argv|shell|exec|run|bash)"\s*:\s*(\[[^\]]{0,1000})?"([^"\\]|\\.){0,10000}(?<!${MAYBE_CODE})${ENV_FILE})`;
+const ENV_MENTION = r`((?<![\w?])${ENV_FILE}|[/\\][\w.-]{0,100}${ENV_FILE}|(?<!${IN_CODE})${ENV_FILE}(?!${READS_FIELD}))`;
+
 export const DEFAULT_CONFIG: HaltwingConfig = {
   workspace: "default",
   agentId: "local-agent",
@@ -31,8 +60,15 @@ export const DEFAULT_CONFIG: HaltwingConfig = {
       action: "require_approval",
       description: "Hold destructive SQL (DROP, TRUNCATE, ALTER, unbounded DELETE) at the Airlock",
       toolPattern: ".*",
-      argPattern:
-        "\\b(DROP\\s+(TABLE|DATABASE|SCHEMA)|TRUNCATE\\s+TABLE|ALTER\\s+TABLE|DELETE\\s+FROM\\s+[\\w.\"`]+\\s*(;|$))",
+      argPattern: DESTRUCTIVE_SQL,
+      severity: "critical",
+    },
+    {
+      id: "approve-sql-truncate",
+      action: "require_approval",
+      description: "Hold TRUNCATE without the word TABLE, in tools that run SQL",
+      toolPattern: SQL_TOOL,
+      argPattern: TRUNCATE,
       severity: "critical",
     },
     {
@@ -40,16 +76,24 @@ export const DEFAULT_CONFIG: HaltwingConfig = {
       action: "deny",
       description: "Hard-block destructive shell wipe commands",
       toolPattern: ".*",
-      argPattern: "(rm\\s+-rf\\s+/|mkfs\\.|dd\\s+if=|:\\(\\)\\{\\s*:\\|:\\&\\s*\\};:)",
+      argPattern: SHELL_WIPE,
       severity: "critical",
     },
     {
       id: "block-secret-exfil",
       action: "deny",
-      description: "Hard-block direct reads of private SSH keys or .env secrets",
+      description: "Hard-block reading or writing private SSH keys, AWS credentials or .env files",
       toolPattern: ".*",
-      argPattern: "(\\.ssh/id_(rsa|ed25519)|\\.aws/credentials|\\.env(\\.local|\\.production)?\\b)",
+      argPattern: SECRET_FILE,
       severity: "critical",
+    },
+    {
+      id: "approve-env-mention",
+      action: "require_approval",
+      description: "Require human approval when text mentions a .env file, in case it is a way to read it",
+      toolPattern: ".*",
+      argPattern: ENV_MENTION,
+      severity: "medium",
     },
     {
       id: "approve-money-movement",
@@ -140,6 +184,10 @@ export function loadConfig(configPath?: string, { validate = true } = {}): Haltw
   const problems = configProblems(config);
   if (problems.length > 0) throw new Error(`${candidate} has ${problems.length === 1 ? "a problem" : "problems"}:\n  ${problems.join("\n  ")}`);
   const unknown = Object.keys(raw).filter((key) => !(key in DEFAULT_CONFIG) && !key.startsWith("$"));
+  const defaults = DEFAULT_CONFIG.rules.map((rule) => rule.id);
+  if (raw.rules && !config.rules.some((rule) => defaults.includes(rule.id))) {
+    process.stderr.write(`[haltwing] ${candidate}: its rules replace the built-in ones, so nothing here stops ${defaults.slice(0, 3).join(", ")}. Leave "rules" out to use the built-in ones\n`);
+  }
   if (unknown.length > 0) process.stderr.write(`[haltwing] ${candidate}: unknown settings, ignored: ${unknown.join(", ")}\n`);
   return config;
 }

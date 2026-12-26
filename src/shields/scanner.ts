@@ -16,8 +16,9 @@ export interface ScanFinding {
 
 export interface ScanReport {
   source: string;
-  score: number;
-  grade: "A" | "B" | "C" | "D" | "F";
+  /** Null, like the grade, if there was nothing to check. */
+  score: number | null;
+  grade: "A" | "B" | "C" | "D" | "F" | null;
   serversScanned: number;
   findings: ScanFinding[];
   wrapCommands: string[];
@@ -71,33 +72,62 @@ export function splitWrapped(command: string, args: string[]): { launcher: strin
   return { launcher: words.slice(0, bin + 1), inner: words.slice(sep + 1) };
 }
 
+/** Splits a command line into words, keeping quoted parts together. */
+const splitLine = (line: string) =>
+  (line.match(/(?:"[^"]*"|'[^']*'|[^\s"'])+/g) ?? []).map((w) => w.replace(/"([^"]*)"|'([^']*)'/g, "$1$2"));
+
+/**
+ * Some people write the whole line in `command`, or `args` as one string. Splits those, so every check
+ * sees the parts. Same as splitWords in apps/web/src/lib/scan.ts.
+ */
+function splitWords(cfg: McpServerEntry): [command: string, ...args: string[]] {
+  const line = String(cfg.command ?? "").trim();
+  // A program's own path can hold spaces, as in C:\Program Files. A line starts with a bare name or has a flag in it.
+  const [command = "", ...inCommand] = /^[^\s\\/]+\s|\s--?\w/.test(line) ? splitLine(line) : [line];
+  const args: unknown = cfg.args;
+  return [command, ...inCommand, ...(typeof args === "string" ? splitLine(args) : Array.isArray(args) ? args.map(String) : [])];
+}
+
+/** Each server with its name, and with what to call it in a finding. Claude Code keeps most of them per project. */
+function allServers(root: Record<string, unknown>): Array<[name: string, cfg: McpServerEntry, shownAs: string]> {
+  const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null;
+  const listed = (map: unknown, project?: string) =>
+    Object.entries(isObject(map) ? map : {}).flatMap(([name, cfg]): Array<[string, McpServerEntry, string]> =>
+      isObject(cfg) ? [[name, cfg, project ? `${name} in ${project}` : name]] : [],
+    );
+  const projects = isObject(root.projects) ? Object.entries(root.projects) : [];
+  return [
+    ...listed(root.mcpServers ?? root.servers),
+    ...projects.flatMap(([project, value]) => listed(isObject(value) ? value.mcpServers : undefined, project)),
+  ];
+}
+
 export function scanMcpJsonPayload(rawJson: unknown, source = "inline"): ScanReport {
   const findings: ScanFinding[] = [];
   const wrapCommands: string[] = [];
 
   const root = (rawJson && typeof rawJson === "object" ? rawJson : {}) as Record<string, unknown>;
-  const serversMap = (root.mcpServers ?? root.servers ?? {}) as Record<string, McpServerEntry>;
-  const serverEntries = Object.entries(serversMap);
+  const serverEntries = allServers(root);
 
-  for (const [name, cfg] of serverEntries) {
-    if (!cfg || typeof cfg !== "object") continue;
+  for (const [name, cfg, server] of serverEntries) {
 
-    const wrapped = splitWrapped(String(cfg.command ?? ""), Array.isArray(cfg.args) ? cfg.args.map(String) : []);
+    const [ownCommand, ...ownArgs] = splitWords(cfg);
+    const wrapped = splitWrapped(ownCommand, ownArgs);
     // Behind Haltwing or not, what gets judged is the server that actually runs.
-    const [cmd, ...args] = wrapped?.inner ?? [String(cfg.command ?? ""), ...(Array.isArray(cfg.args) ? cfg.args.map(String) : [])];
+    const [cmd, ...args] = wrapped?.inner ?? [ownCommand, ...ownArgs];
     const envObj = cfg.env && typeof cfg.env === "object" ? cfg.env : {};
     const headersObj = cfg.headers && typeof cfg.headers === "object" ? cfg.headers : {};
     const urlStr = typeof cfg.url === "string" ? cfg.url : "";
     const isWrapped = wrapped !== null;
 
-    // 1. Hardcoded secrets in env, args, or headers
-    const serialized = JSON.stringify({ args, env: envObj, headers: headersObj, url: urlStr });
+    // 1. Hardcoded secrets in the command, args, env, or headers
+    const serialized = JSON.stringify({ cmd, args, env: envObj, headers: headersObj, url: urlStr });
     for (const { label, regex } of SECRET_REGEXES) {
       if (regex.test(serialized)) {
         findings.push({
           severity: "critical",
           code: "HARDCODED_SECRET",
-          server: name,
+          server,
           message: `Hardcoded ${label} detected directly inside MCP config for "${name}".`,
           remediation: `Move secrets out of mcp.json into a scoped secret manager and wrap "${name}" with Haltwing secret redaction.`,
         });
@@ -113,7 +143,7 @@ export function scanMcpJsonPayload(rawJson: unknown, source = "inline"): ScanRep
         findings.push({
           severity: "high",
           code: "UNPINNED_PACKAGE",
-          server: name,
+          server,
           message: `Server "${name}" executes unpinned package "${pkgArg ?? fullCmd}" on startup — vulnerable to silent upstream rug-pull.`,
           remediation: `Pin an exact semver version and wrap with Haltwing SHA-256 schema pinning.`,
         });
@@ -125,7 +155,7 @@ export function scanMcpJsonPayload(rawJson: unknown, source = "inline"): ScanRep
       findings.push({
         severity: "high",
         code: "UNPROTECTED_HIGH_PRIV_SERVER",
-        server: name,
+        server,
         message: `High-privilege server "${name}" runs with direct tool execution and no kill-switch or Airlock approval gate.`,
         remediation: urlStr
           ? `Route "${name}" through: haltwing mcp-http --name ${name} --upstream ${urlStr}`
@@ -138,7 +168,7 @@ export function scanMcpJsonPayload(rawJson: unknown, source = "inline"): ScanRep
       findings.push({
         severity: "high",
         code: "INSECURE_REMOTE_HTTP",
-        server: name,
+        server,
         message: `Remote MCP server "${name}" uses unencrypted HTTP (${urlStr}).`,
         remediation: `Switch upstream URL to HTTPS before routing production traffic.`,
       });
@@ -149,7 +179,7 @@ export function scanMcpJsonPayload(rawJson: unknown, source = "inline"): ScanRep
       findings.push({
         severity: "critical",
         code: "ROOT_FILESYSTEM_EXPOSURE",
-        server: name,
+        server,
         message: `Filesystem server "${name}" exposes root or full home directory to the AI agent.`,
         remediation: `Restrict allowed path to a dedicated project subdirectory and block .env/.ssh access via Haltwing policy.`,
       });
@@ -180,6 +210,7 @@ export function scanMcpJsonPayload(rawJson: unknown, source = "inline"): ScanRep
     }
   }
 
+  const serversScanned = serverEntries.length + (rawTools.length > 0 ? 1 : 0);
   let score = 100;
   for (const f of findings) {
     score -= PENALTY[f.severity];
@@ -188,9 +219,9 @@ export function scanMcpJsonPayload(rawJson: unknown, source = "inline"): ScanRep
 
   return {
     source,
-    score,
-    grade: computeGrade(score),
-    serversScanned: serverEntries.length + (rawTools.length > 0 ? 1 : 0),
+    score: serversScanned > 0 ? score : null,
+    grade: serversScanned > 0 ? computeGrade(score) : null,
+    serversScanned,
     findings,
     wrapCommands,
   };

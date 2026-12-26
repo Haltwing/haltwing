@@ -72,7 +72,7 @@ export const resetMessage = (clearedAt: string) => `haltwing-reset-v1\n${cleared
 
 export class OperatorGate {
   private pinned?: OperatorRecord;
-  private readonly file: string;
+  public readonly file: string;
 
   constructor(file: string) {
     this.file = file;
@@ -84,7 +84,17 @@ export class OperatorGate {
    * of a running proxy. Until one exists it is looked up each time.
    */
   public record(): OperatorRecord | null {
-    if (this.pinned) return this.pinned;
+    this.pinned ??= this.onDisk() ?? undefined;
+    return this.pinned ?? null;
+  }
+
+  /** Whether the passcode was changed since. This process goes on expecting the old one. */
+  public wasReplaced(): boolean {
+    const now = this.pinned && this.onDisk();
+    return Boolean(now && now.publicKey !== this.pinned?.publicKey);
+  }
+
+  private onDisk(): OperatorRecord | null {
     if (!this.file) return null;
     let raw: string;
     try {
@@ -98,7 +108,6 @@ export class OperatorGate {
         r.version === 1 && typeof r.salt === "string" && Number.isInteger(r.iterations) &&
         Buffer.from(r.publicKey, "base64").length === 32
       ) {
-        this.pinned = r;
         return r;
       }
     } catch {

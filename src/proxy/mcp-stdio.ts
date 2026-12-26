@@ -3,7 +3,7 @@ import type { HaltwingConfig, JsonRpcRequest, JsonRpcResponse } from "../types.j
 import { duplicateKey } from "../util/json.js";
 import { LineSplitter } from "../util/lines.js";
 import { startAirlockServer, type AirlockServerHandle } from "./airlock-ui.js";
-import { askedBy, Guard, type Asked } from "./guard.js";
+import { askedBy, Guard, isServerFailure, type Asked } from "./guard.js";
 import { parseClientMessage } from "./local-http.js";
 import { peerDirectory, PeerRegistry } from "./peers.js";
 
@@ -41,6 +41,7 @@ export class McpStdioProxy {
   private readonly deciding = new Map<string, AbortController>();
   private child?: ChildProcessWithoutNullStreams;
   private uiHandle?: AirlockServerHandle;
+  private stopWatching?: () => void;
 
   constructor(options: McpProxyOptions) {
     this.options = options;
@@ -106,11 +107,12 @@ export class McpStdioProxy {
     const key = JSON.stringify(msg.id ?? null);
     const asked = this.asked.get(key);
     this.asked.delete(key);
-    if (msg.error) this.circuit.recordError(msg.error.code);
+    if (msg.error && isServerFailure(msg.error.code)) this.guard.serverFailed(`error ${msg.error.code}`);
     replyToClient(this.guard.inspect(msg, asked));
   }
 
   public async startStdio(): Promise<void> {
+    this.stopWatching = this.circuit.watch();
     if (this.options.enableAirlockUi !== false) {
       this.uiHandle = await startAirlockServer({
         port: this.options.config.airlockPort,
@@ -212,6 +214,7 @@ export class McpStdioProxy {
   }
 
   public async stop(): Promise<void> {
+    this.stopWatching?.();
     this.airlock.stop();
     if (this.child && !this.child.killed) {
       this.child.kill();

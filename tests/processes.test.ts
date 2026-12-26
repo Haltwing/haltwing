@@ -1,4 +1,5 @@
 // The real commands, as processes: killed, paused, crashed, flooded, and sharing a config.
+import "./home.js";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";

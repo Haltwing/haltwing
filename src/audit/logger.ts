@@ -16,7 +16,7 @@ function computeEntryHash(payload: Omit<AuditEntry, "hash">): string {
  * Calls `onLine` for every complete line from byte `start`, and returns where the last one ended.
  * Reads in pieces, because a log that grew for months doesn't fit in one string.
  */
-function readLines(filePath: string, start: number, onLine: (line: string) => void): number {
+export function readLines(filePath: string, start: number, onLine: (line: string) => void): number {
   const fd = fs.openSync(filePath, "r");
   try {
     let at = start;
@@ -177,6 +177,20 @@ export class AuditLogger {
     return Number(total.toFixed(6));
   }
 
+  /** When the spend of the last `windowMs` will be below `usd`, if nothing more is spent. */
+  public spendFallsBelow(usd: number, windowMs: number): number {
+    const now = Date.now();
+    let left = this.spendSince(now - windowMs);
+    let at = now;
+    for (const s of this.spend) {
+      if (left < usd) break;
+      if (s.ts < now - windowMs) continue;
+      left -= s.usd;
+      at = s.ts + windowMs;
+    }
+    return at;
+  }
+
   public getRecent(limit = 50): AuditEntry[] {
     this.sync();
     return this.recent.slice(-limit).reverse();
@@ -189,7 +203,8 @@ export function verifyAuditLog(filePath: string): {
   error?: string;
 } {
   if (!fs.existsSync(filePath)) {
-    return { valid: true, totalEntries: 0 };
+    // Someone may have deleted it, so this can't count as fine.
+    return { valid: false, totalEntries: 0, error: `No audit log at ${filePath}` };
   }
   let expectedPrev = GENESIS_HASH;
   let count = 0;
@@ -223,5 +238,6 @@ export function verifyAuditLog(filePath: string): {
   fs.readSync(fd, rest, 0, rest.length, end);
   fs.closeSync(fd);
   if (rest.toString("utf8").trim()) check(rest.toString("utf8"));
+  if (!error && count === 0) error = `The audit log at ${filePath} is empty`;
   return error ? { valid: false, totalEntries: count, error } : { valid: true, totalEntries: count };
 }

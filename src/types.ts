@@ -43,6 +43,11 @@ export interface ServerPinRecord {
   serverId: string;
   pinnedAt: string;
   tools: Record<string, PinnedToolRecord>;
+  /**
+   * Set by `haltwing setup` if several servers used this name before, so these tools may belong to another
+   * one. The first complete tool list settles it, and removes this.
+   */
+  sharedBefore?: string;
 }
 
 /** Where logins to a remote server go. Holds no secrets: a client id is public. */

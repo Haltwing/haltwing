@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { stringsIn } from "../util/json.js";
 import type {
   McpToolDefinition,
   LoginPin,
@@ -70,6 +71,22 @@ export function scanSuspiciousDescription(description: string): string[] {
   return hits;
 }
 
+function recordsOf(tools: McpToolDefinition[], pinnedAt: string): Record<string, PinnedToolRecord> {
+  const records = Object.create(null) as Record<string, PinnedToolRecord>;
+  for (const tool of tools) {
+    const { sha256, inputSchemaJson, description } = hashToolDefinition(tool);
+    records[tool.name] = { name: tool.name, sha256, description, inputSchemaJson, extrasSha256: hashExtras(tool) ?? null, pinnedAt };
+  }
+  return records;
+}
+
+/** Gives a server the pins it had under a name that it shared. `checked`: they are certainly its own. */
+export interface PinCopy {
+  from: string;
+  to: string;
+  checked: boolean;
+}
+
 export class SchemaPinShield {
   private readonly lockfilePath: string;
   private lockfile: SchemaLockfile;
@@ -128,6 +145,8 @@ export class SchemaPinShield {
     status: "PINNED_NEW" | "VERIFIED" | "DRIFT_DETECTED";
     violations: SchemaDriftViolation[];
     pinnedCount: number;
+    /** Tools that came or went when a server got pins of its own, after sharing them with another. */
+    adopted?: string[];
   } {
     for (const tool of tools) {
       if (typeof tool?.name !== "string" || !["string", "undefined"].includes(typeof tool.description)) {
@@ -149,18 +168,7 @@ export class SchemaPinShield {
       if (!earlier) throw new Error("This page of the tool list can't be checked. List the tools from the start.");
       // Pin once, when the last page is in, so that later additions count as drift.
       if (!complete) return { status: "VERIFIED", violations: [], pinnedCount: 0 };
-      const records = Object.create(null) as Record<string, PinnedToolRecord>;
-      for (const tool of listed) {
-        const { sha256, inputSchemaJson, description } = hashToolDefinition(tool);
-        records[tool.name] = {
-          name: tool.name,
-          sha256,
-          description,
-          inputSchemaJson,
-          extrasSha256: hashExtras(tool) ?? null,
-          pinnedAt: now,
-        };
-      }
+      const records = recordsOf(listed, now);
       let pinnedHere = false;
       this.updateLockfile((lockfile) => {
         // Another process may have pinned this server since we loaded the file.
@@ -188,7 +196,8 @@ export class SchemaPinShield {
           toolName: tool.name,
           actualHash: sha256,
           currentDescription: description,
-          suspiciousIndicators: scanSuspiciousDescription(description),
+          // Everything in it reaches the model, not only the description.
+          suspiciousIndicators: scanSuspiciousDescription(stringsIn(tool).join("\n")),
         });
         continue;
       }
@@ -222,6 +231,25 @@ export class SchemaPinShield {
       }
     }
 
+    // These pins may be another server's, which has more or fewer tools. A tool that differs is never fine.
+    const settles = (v: SchemaDriftViolation) => v.kind !== "MODIFIED_TOOL" && v.suspiciousIndicators.length === 0;
+    if (existing.sharedBefore !== undefined && violations.every(settles)) {
+      if (!earlier) throw new Error("This page of the tool list can't be checked. List the tools from the start.");
+      if (!complete) return { status: "VERIFIED", violations: [], pinnedCount: 0 };
+      // Not only what is new on this page, but on all of them.
+      const adopted = [...seen].filter((name) => !Object.hasOwn(existing!.tools, name)).map((name) => `new: ${name}`)
+        .concat(violations.filter((v) => v.kind === "REMOVED_TOOL").map((v) => `gone: ${v.toolName}`));
+      let settledHere = false;
+      this.updateLockfile((lockfile) => {
+        if (!Object.hasOwn(lockfile.servers, serverId) || lockfile.servers[serverId].sharedBefore === undefined) return;
+        lockfile.servers[serverId] = { serverId, pinnedAt: now, tools: recordsOf(listed, now) };
+        settledHere = true;
+      });
+      // Another process was first, so its pins count now.
+      if (!settledHere) return this.verifyOrPin(serverId, tools, page);
+      return { status: adopted.length > 0 ? "PINNED_NEW" : "VERIFIED", violations: [], pinnedCount: listed.length, ...(adopted.length > 0 && { adopted }) };
+    }
+
     if (violations.length > 0) {
       return { status: "DRIFT_DETECTED", violations, pinnedCount: Object.keys(existing.tools).length };
     }
@@ -239,6 +267,29 @@ export class SchemaPinShield {
 
   private pinsOf(serverId: string) {
     return Object.hasOwn(this.lockfile.servers, serverId) ? this.lockfile.servers[serverId] : undefined;
+  }
+
+  /** Every server with pinned tools or a pinned login. */
+  public names(): string[] {
+    const { servers, logins } = this.lockfile;
+    return [...new Set([...Object.keys(servers), ...Object.keys(logins ?? {})])];
+  }
+
+  public hasPins(serverId: string): boolean {
+    return this.pinsOf(serverId) !== undefined;
+  }
+
+  /** For servers that get a name of their own. Never replaces pins that a server already has under its new name. */
+  public copyPins(copies: PinCopy[]): void {
+    if (copies.length === 0) return;
+    this.updateLockfile(({ servers }) => {
+      // Marking the name itself goes last, so that the others see what was there.
+      for (const { from, to, checked } of copies.toSorted((a, b) => Number(a.from === a.to) - Number(b.from === b.to))) {
+        if (!Object.hasOwn(servers, from) || (to !== from && Object.hasOwn(servers, to))) continue;
+        const { sharedBefore, ...pins } = servers[from];
+        servers[to] = { ...pins, serverId: to, ...(checked && sharedBefore === undefined ? {} : { sharedBefore: from }) };
+      }
+    });
   }
 
   public isToolPinned(serverId: string, toolName: string): boolean {
