@@ -23,170 +23,309 @@ const DASHBOARD_HTML = `<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>HALTWING // AIRLOCK</title>
+<title>Haltwing</title>
+<link id="icon" rel="icon" href="data:," />
 <style>
+  /* Host Grotesk, Copyright 2023 The Host Grotesk Project Authors, SIL Open Font License 1.1 (LICENSE-HostGrotesk.txt). Basic Latin only. */
+  @font-face {
+    font-family: "Host Grotesk"; font-weight: 400 700; font-display: block;
+    src: url(data:font/woff2;base64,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) format("woff2");
+  }
   :root {
-    --bg: #08080a;
-    --panel: #111115;
-    --border: #24242c;
-    --text: #f3f4f6;
-    --muted: #8b8d98;
-    --red: #ef4444;
-    --amber: #f59e0b;
-    --green: #10b981;
+    --bg: #08080a; --panel: #101014; --raised: #18181d; --line: #24242c; --line-strong: #3b3b46;
+    --text: #f4f4f5; --muted: #a1a1aa; --dim: #83838e;
+    --red: #ef4444; --amber: #f59e0b; --green: #10b981; --brand: #ff5500;
+    --ease: cubic-bezier(0.23, 1, 0.32, 1);
+    color-scheme: dark;
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   body {
-    margin: 0;
-    background: var(--bg);
-    color: var(--text);
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    font-size: 13px;
-    line-height: 1.5;
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.55 "Host Grotesk", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
   }
-  .wrap { max-width: 1040px; margin: 0 auto; padding: 24px; }
-  header {
-    display: flex; align-items: center; justify-content: space-between;
-    border-bottom: 1px solid var(--border); padding-bottom: 16px; margin-bottom: 20px;
-  }
-  .brand { font-size: 18px; font-weight: 800; letter-spacing: 0.1em; display: flex; align-items: center; gap: 10px; }
-  .pill { padding: 3px 10px; border-radius: 3px; font-size: 11px; font-weight: 700; letter-spacing: 0.08em; }
-  .pill-armed { background: rgba(16,185,129,0.15); color: var(--green); border: 1px solid rgba(16,185,129,0.4); }
-  .pill-killed { background: rgba(239,68,68,0.2); color: var(--red); border: 1px solid var(--red); }
-  .pill-lost { background: rgba(245,158,11,0.15); color: var(--amber); border: 1px solid rgba(245,158,11,0.4); }
-  .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 20px; }
-  .card { background: var(--panel); border: 1px solid var(--border); padding: 14px; border-radius: 4px; }
-  .label { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; }
-  .val { font-size: 20px; font-weight: 700; margin-top: 4px; }
-  h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.1em; color: var(--muted); margin: 22px 0 10px; }
-  .btn {
-    border: 1px solid var(--border); background: #191920; color: var(--text);
-    padding: 8px 14px; font-family: inherit; font-size: 12px; font-weight: 700;
-    cursor: pointer; border-radius: 3px; letter-spacing: 0.04em;
-  }
-  .btn:hover { filter: brightness(1.15); }
-  .btn-kill { background: var(--red); border-color: var(--red); color: #fff; }
-  .btn-approve { background: var(--green); border-color: var(--green); color: #04130d; }
-  .btn-deny { background: #26262f; border-color: #3f3f4e; color: #fff; }
-  .approval-card {
-    background: #170d0f; border: 1px solid rgba(239,68,68,0.6); padding: 16px;
-    border-radius: 4px; margin-bottom: 12px;
-  }
-  .approval-card.check { background: #15110a; border-color: rgba(245,158,11,0.55); }
-  .approval-card.routine { background: #0b1310; border-color: rgba(16,185,129,0.5); }
-  .approval-card.done { background: var(--panel); border-color: var(--border); color: var(--muted); }
-  .approval-card.stopped { background: #170d0f; border-color: var(--red); }
-  /* Both are in the same place, so the card keeps its height when one takes over from the other. */
-  .top { display: grid; }
-  .top > * { grid-area: 1 / 1; min-width: 0; }
-  .end { display: none; align-self: center; overflow-wrap: anywhere; }
-  .stopped .end { display: block; }
-  .stopped .help { visibility: hidden; }
-  .end b { display: block; color: var(--red); font-size: 56px; line-height: 1; font-weight: 800; letter-spacing: 0.04em; }
-  .end p { color: var(--text); font-size: 17px; font-weight: 600; margin: 16px 0 0; }
-  .help { padding-bottom: 14px; margin-bottom: 14px; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
-  .verdict { white-space: nowrap; font-size: 15px; font-weight: 800; letter-spacing: 0.08em; padding: 4px 10px; border-radius: 3px; background: var(--red); color: #fff; }
-  .check .verdict { background: var(--amber); color: #1a1000; }
-  .routine .verdict { background: var(--green); color: #04130d; }
-  .does { font-size: 20px; line-height: 1.4; font-weight: 700; margin: 14px 0 0; }
-  .name { background: rgba(255,255,255,0.1); border-radius: 3px; padding: 0 4px; }
-  .more { color: var(--amber); font-weight: 700; margin: 6px 0 0; }
-  .facts { display: grid; grid-template-columns: 170px 1fr; gap: 8px 16px; margin: 16px 0 0; }
-  .facts dt { color: var(--muted); }
-  .facts dd { margin: 0; }
-  .approval-card.done pre { color: var(--muted); }
-  .result { align-self: center; font-weight: 700; }
+  h1, h2, h3, p, dl, dd { margin: 0; }
+  h1, h2 { font-weight: 400; letter-spacing: -0.035em; line-height: 1.08; text-wrap: balance; }
+  b { font-weight: 600; }
+  code, pre, .code { font: 12.5px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-variant-ligatures: none; }
+  :focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+  .shell { width: 100%; max-width: 1248px; margin: 0 auto; padding: 0 clamp(16px, 4vw, 40px); }
   .muted { color: var(--muted); }
-  .killed {
-    background: rgba(239,68,68,0.1); border: 1px solid var(--red); border-radius: 4px;
-    padding: 14px 16px; margin-bottom: 20px; overflow-wrap: anywhere;
+  .small { font-size: 14px; line-height: 1.45; }
+
+  .btn {
+    display: inline-flex; min-height: 40px; align-items: center; justify-content: center; gap: 8px;
+    white-space: nowrap; border: 0; border-radius: 999px; padding: 0 20px; cursor: pointer;
+    font: 500 14px/1.4 "Host Grotesk", system-ui, sans-serif; color: var(--text);
+    background: rgb(255 255 255 / 0.08); box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.12);
+    transition: transform 160ms var(--ease), background-color 150ms ease, filter 150ms ease, opacity 150ms ease;
   }
-  .killed .actions { margin-top: 10px; align-items: center; }
-  .killed[hidden], .killed .actions[hidden], .empty[hidden] { display: none; }
-  .approval-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
-  .sev-critical { color: var(--red); font-weight: 800; }
-  .sev-high { color: var(--amber); font-weight: 800; }
-  pre {
-    background: #09090c; border: 1px solid var(--border); padding: 10px;
-    white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; margin: 10px 0; color: #d1d5db;
-  }
-  pre.whole { max-height: 50vh; overflow-y: auto; color-scheme: dark; }
-  .actions, .lock { display: flex; gap: 8px; }
-  .approval-card .actions { flex-wrap: wrap; }
-  .lock[hidden], .btn[hidden] { display: none; }
+  .btn:hover { background: rgb(255 255 255 / 0.14); }
+  .btn:active:not(:disabled) { transform: scale(0.97); }
+  .btn:disabled, .btn.moving { opacity: 0.5; cursor: not-allowed; }
+  .btn-main { background: var(--text); color: var(--bg); box-shadow: none; }
+  .btn-main:hover { background: #fff; }
+  .btn-approve { background: var(--green); color: var(--bg); box-shadow: none; }
+  .btn-deny, .btn-stop { background: var(--red); color: var(--bg); box-shadow: none; }
+  .btn-approve:hover { background: var(--green); filter: brightness(1.1); }
+  .btn-deny:hover, .btn-stop:hover { background: var(--red); filter: brightness(1.1); }
+  /* Only an outline next to Deny: it stops every agent, so the two must not look alike. */
+  .btn-kill { background: transparent; color: var(--red); box-shadow: inset 0 0 0 1px rgb(239 68 68 / 0.7); }
+  .btn-kill:hover { background: rgb(239 68 68 / 0.1); }
+
+  header { position: sticky; top: 0; z-index: 2; border-bottom: 1px solid rgb(255 255 255 / 0.08); background: rgb(8 8 10 / 0.8); backdrop-filter: blur(24px); }
+  header .shell { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 24px; min-height: 68px; padding-block: 12px; }
+  .brand { display: flex; align-items: center; gap: 10px; font-size: 18px; font-weight: 500; letter-spacing: -0.025em; }
+  .brand svg { height: 18px; color: var(--brand); }
+  .pill { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+  .pill::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--green); }
+  .pill-killed::before { background: var(--red); }
+  .pill-lost::before { background: var(--amber); }
+  header .actions { display: flex; gap: 8px; margin-left: auto; }
+
+  .killed { background: var(--red); color: var(--bg); font-weight: 500; }
+  .killed .shell { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 24px; padding-block: 16px; }
+  .killed .why { display: flex; align-items: center; gap: 16px; min-width: 0; flex: 1 1 320px; }
+  .killed svg { height: 36px; flex: none; }
+  .killed h2 { font-size: 18px; font-weight: 700; letter-spacing: 0; line-height: 1.5; }
+  .killed p, .killed .shell > div { overflow-wrap: anywhere; min-width: 0; }
+  .killed .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+  .killed code { font-weight: 600; }
+  .killed .btn { color: var(--bg); background: transparent; box-shadow: inset 0 0 0 1px var(--bg); }
+  .killed .btn-main { background: var(--bg); color: var(--text); }
+
+  main.shell { padding-block: 32px 96px; }
+  #note { margin-bottom: 24px; border: 1px solid rgb(245 158 11 / 0.5); border-radius: 10px; background: rgb(245 158 11 / 0.1); padding: 12px 16px; overflow-wrap: anywhere; }
+  .columns { display: grid; grid-template-columns: minmax(0, 7fr) minmax(0, 4fr); gap: 20px 24px; align-items: start; }
+  #waiting { grid-column: 1 / -1; font-size: 36px; }
+  aside { display: grid; gap: 16px; }
+  .panel { border-radius: 18px; background: var(--panel); padding: 24px; }
+  .panel h2 { font-size: 20px; letter-spacing: -0.025em; line-height: 1.3; }
+
+  /* Locked must be seen from the corner of an eye, above all while a call waits. */
+  .lockbox { border: 1px solid rgb(245 158 11 / 0.35); }
+  .lockbox.urgent { border-color: var(--amber); background: #1d1609; box-shadow: 0 0 0 4px rgb(245 158 11 / 0.14); }
+  .lockbox h2 { display: flex; align-items: center; gap: 10px; }
+  .lockbox h2 svg { flex: none; width: 20px; height: 20px; color: var(--amber); }
+  .lockbox p { margin-top: 8px; }
+  .lockbox code { display: block; margin-top: 16px; border-radius: 10px; background: var(--bg); padding: 10px 14px; user-select: all; }
+  .lock { display: flex; gap: 8px; margin-top: 16px; }
   .lock input {
-    background: var(--panel); border: 1px solid var(--border); color: var(--text);
-    border-radius: 3px; padding: 8px 10px; font: inherit; width: 150px;
+    flex: 1; min-width: 0; min-height: 40px; border: 1px solid var(--line-strong); border-radius: 10px;
+    background: var(--bg); color: var(--text); padding: 0 12px; font: inherit;
   }
-  .btn:disabled, .btn.moving { opacity: 0.4; cursor: not-allowed; }
-  #note { color: var(--amber); min-height: 1.5em; margin: 0 0 12px; }
-  .empty { color: var(--muted); border: 1px dashed var(--border); padding: 18px; text-align: center; border-radius: 4px; }
-  .log-row {
-    display: grid; grid-template-columns: 95px 190px 70px 1fr; gap: 10px;
-    padding: 8px 10px; border-bottom: 1px solid #18181f; font-size: 12px;
+  .lock input::placeholder { color: var(--dim); }
+  .lock.wrong input { border-color: var(--red); }
+  .lockbox .error { color: var(--red); font-weight: 600; margin-top: 10px; }
+
+  .spend { margin-top: 20px; }
+  .spend + .spend { margin-top: 24px; }
+  .spend > div:first-child { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; font-variant-numeric: tabular-nums; }
+  .bar { height: 8px; margin-top: 10px; border-radius: 999px; overflow: hidden; background: rgb(255 255 255 / 0.1); }
+  .bar > div { height: 100%; border-radius: 999px; background: var(--text); }
+  .bar > .most { background: var(--amber); }
+  .bar > .full { background: var(--red); }
+  .counts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-top: 28px; border-top: 1px solid rgb(255 255 255 / 0.08); padding-top: 20px; }
+  .counts > div { display: flex; flex-direction: column; justify-content: space-between; }
+  .counts dd { margin-top: 4px; font-size: 24px; letter-spacing: -0.035em; line-height: 1.08; }
+
+  #pending { min-width: 0; }
+  .empty { border-radius: 18px; background: var(--panel); padding: 24px; color: var(--muted); }
+  .approval-card {
+    position: relative; overflow: clip; border: 1px solid rgb(245 158 11 / 0.5); border-radius: 18px; background: var(--raised);
+    padding: 20px; box-shadow: 0 1px 0 rgb(255 255 255 / 0.08) inset, 0 32px 64px -16px rgb(0 0 0 / 0.65), 0 8px 20px -8px rgb(0 0 0 / 0.5);
+    overflow-wrap: anywhere; transition: border-color 300ms ease;
   }
-  .dec-ALLOW { color: var(--green); font-weight: 700; }
-  .dec-BLOCK { color: var(--red); font-weight: 700; }
-  .dec-HOLD { color: var(--amber); font-weight: 700; }
+  .approval-card + .approval-card { margin-top: 16px; }
+  .approval-card.danger { border-color: rgb(239 68 68 / 0.5); }
+  .approval-card.routine { border-color: rgb(16 185 129 / 0.5); }
+  .approval-card.done { border-color: rgb(255 255 255 / 0.1); }
+  .approval-card.stopped { border-color: var(--red); }
+  /* Both are in the same place, so the card keeps its height when one takes over from the other. */
+  .top, .act { display: grid; }
+  .top > *, .act > * { grid-area: 1 / 1; min-width: 0; }
+  .now { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 24px; align-items: start; }
+  .verdict { display: inline-block; border-radius: 6px; background: var(--red); color: var(--bg); padding: 4px 10px; font-size: 14px; line-height: 20px; font-weight: 700; letter-spacing: 0.025em; }
+  .check .verdict { background: var(--amber); }
+  .routine .verdict { background: var(--green); }
+  .does { margin-top: 12px; font-size: 20px; line-height: 1.38; font-weight: 600; letter-spacing: -0.025em; }
+  .name { border-radius: 4px; background: rgb(255 255 255 / 0.12); padding: 0 4px; }
+  .more { margin-top: 6px; color: var(--amber); font-size: 14px; font-weight: 600; }
+  .clock { text-align: right; font-size: 14px; line-height: 1.3; color: var(--muted); }
+  .clock b { display: block; color: var(--text); font-size: 52px; line-height: 1; font-weight: 600; letter-spacing: -0.04em; font-variant-numeric: tabular-nums; margin-bottom: 4px; }
+  .clock.soon b { color: var(--red); }
+  .end { display: none; align-self: center; }
+  .end b { display: block; color: var(--red); font-size: 56px; line-height: 1; font-weight: 700; letter-spacing: -0.025em; }
+  .end p { margin-top: 8px; font-size: 18px; font-weight: 600; line-height: 1.38; }
+  .stopped .end { display: block; }
+  .stopped .now, .done .clock { visibility: hidden; }
+  .facts { display: grid; grid-template-columns: 136px 1fr; gap: 6px 16px; margin-top: 16px; font-size: 14px; line-height: 1.43; }
+  .facts dt { color: var(--muted); }
+  .call { margin-top: 16px; border-top: 1px solid rgb(255 255 255 / 0.08); padding-top: 16px; }
+  .call-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 16px; }
+  .call-head h3 { font-size: 16px; font-weight: 500; }
+  .plain h3 { font-size: 20px; letter-spacing: -0.025em; line-height: 1.38; }
+  .call-head code, .plain code { font-size: 0.92em; }
+  .sev { font-size: 14px; font-weight: 600; color: var(--muted); }
+  .sev-critical { color: var(--red); }
+  .sev-high { color: var(--amber); }
+  .sev-medium { color: var(--text); }
+  .approval-card pre { margin: 14px 0 0; border-radius: 10px; background: var(--bg); padding: 12px 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  pre.whole { max-height: 50vh; overflow-y: auto; }
+  .whole-btn { margin-top: 12px; min-height: 34px; padding: 0 16px; }
+  .act { margin-top: 16px; }
+  .buttons { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .outcome { pointer-events: none; min-height: 40px; display: flex; align-items: center; align-self: start; font-weight: 600; color: var(--red); }
+  .outcome.ok { color: var(--green); }
+  .done .buttons, .done .whole-btn { visibility: hidden; }
+  .approval-card:not(.done) .outcome { display: none; }
+  .done .facts, .done .call, .done .now { opacity: 0.6; }
+  .hint { margin-top: 12px; font-size: 14px; line-height: 1.45; color: var(--muted); }
+  .hint.warn { color: var(--amber); font-weight: 600; }
+  .drain { position: absolute; inset: auto 0 0; height: 3px; background: var(--line); }
+  .drain > div { height: 100%; background: var(--amber); transform-origin: left; animation: drain linear both; }
+  .done .drain { display: none; }
+  @keyframes drain { to { transform: scaleX(0); } }
+
+  .log { margin-top: 64px; }
+  .log > h2 { font-size: 30px; }
+  .log > p { margin-top: 6px; }
+  #audit { margin-top: 24px; border-radius: 18px; background: var(--panel); overflow: clip; }
+  .log-row + .log-row { border-top: 1px solid rgb(255 255 255 / 0.06); }
+  .log-row summary {
+    display: grid; grid-template-columns: 116px minmax(0, 1.2fr) minmax(0, 1.4fr) minmax(0, 0.8fr) 16px; gap: 0 16px; align-items: center;
+    padding: 12px 20px; font-size: 14px; line-height: 1.43; cursor: pointer; list-style: none;
+  }
+  .log-row summary::-webkit-details-marker { display: none; }
+  .log-row summary:hover { background: rgb(255 255 255 / 0.04); }
+  .log-row summary > * { overflow-wrap: anywhere; }
+  .log-row time { font-variant-numeric: tabular-nums; color: var(--muted); }
+  .log-row summary > svg { width: 12px; color: var(--dim); transition: transform 160ms var(--ease); }
+  .log-row[open] summary > svg { transform: rotate(90deg); }
+  .dec { font-weight: 600; }
+  .dec-ALLOW { color: var(--green); }
+  .dec-BLOCK { color: var(--red); }
+  .dec-HOLD { color: var(--amber); }
+  .entry { background: rgb(8 8 10 / 0.6); padding: 20px; }
+  .entry pre { margin: 0 0 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .entry dl { display: grid; grid-template-columns: 120px 1fr; gap: 4px 16px; word-break: break-all; }
+  .entry dt { color: var(--dim); }
+
+  @media (max-width: 900px) {
+    .columns { display: flex; flex-direction: column; align-items: stretch; }
+    aside { display: contents; }
+    #waiting { order: 0; }
+    .lockbox { order: 1; }
+    #pending { order: 2; }
+    .totals { order: 3; }
+  }
   @media (max-width: 640px) {
-    .wrap { padding: 16px; }
-    header, header .actions { flex-wrap: wrap; gap: 10px; }
-    .grid { grid-template-columns: 1fr 1fr; }
-    .val { font-size: 16px; }
-    .help .approval-head { flex-wrap: wrap; gap: 6px; }
+    header .shell { min-height: 57px; padding-block: 8px; gap: 8px 14px; }
+    header .shell { gap: 8px 12px; }
+    header .btn { padding: 0 13px; font-size: 13px; }
+    header .actions { gap: 6px; }
+    .pill { gap: 6px; font-size: 13px; }
+    /* The buttons take two rows here, and what became of the call fills their place. */
+    .outcome { align-self: stretch; margin-bottom: 32px; justify-content: center; border-radius: 10px; background: var(--bg); font-size: 18px; }
+    main.shell { padding-block: 24px 72px; }
+    .lockbox h2 { font-size: 18px; }
+    #waiting { font-size: 30px; }
+    .panel { padding: 20px; }
+    .approval-card { padding: 16px; }
+    .now { gap: 0 12px; }
+    .now > .does, .now > .more { grid-column: 1 / -1; }
+    .clock b { font-size: 44px; margin-bottom: 2px; }
+    .end b { font-size: 48px; }
     .facts { grid-template-columns: 1fr; gap: 0; }
-    .facts dd { margin-bottom: 10px; }
-    .does { font-size: 17px; }
-    .end b { font-size: 44px; }
-    .log-row { grid-template-columns: 1fr auto; gap: 2px 10px; }
+    .facts dd { margin-bottom: 8px; }
+    .buttons { grid-template-columns: 1fr 1fr; }
+    .buttons .btn { min-height: 48px; }
+    .buttons > .wide { grid-column: 1 / -1; }
+    .log { margin-top: 48px; }
+    .log-row summary { grid-template-columns: minmax(0, 1fr) auto 12px; gap: 2px 12px; padding: 12px 16px; }
+    .log-row summary > .dec { order: -1; }
+    .log-row summary > .subject { order: 1; grid-column: 1 / -1; }
+    .log-row summary > .agent { order: 2; grid-column: 1 / -1; }
+    .entry { padding: 16px; }
+    .entry dl { grid-template-columns: 1fr; gap: 0; }
+    .entry dd { margin-bottom: 8px; }
   }
+  @media (prefers-reduced-motion: reduce) { .btn, .approval-card, .log-row summary > svg { transition: none; } }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <header>
-    <div class="brand">
-      <span>■ HALTWING</span>
-      <span id="status-pill" class="pill pill-armed">ARMED</span>
-    </div>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="wings" viewBox="0 0 86 64"><path id="wing" fill="currentColor" d="M12 53 34.5 59 39 64H16.5zM2.5 31 31 45.5 37 56 8 47zM0 0 25.5 20 35 43.5 4 23z" /><use href="#wing" transform="matrix(-1 0 0 1 86 0)" /></symbol>
+  <svg id="arrow" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m4 2 4 4-4 4" /></svg>
+</svg>
+<header>
+  <div class="shell">
+    <h1 class="brand"><svg viewBox="0 0 86 64" aria-hidden="true"><use href="#wings" /></svg>Haltwing</h1>
+    <span id="status-pill" class="pill" role="status">Armed</span>
     <div class="actions">
-      <form id="lock" class="lock" hidden>
-        <input id="passcode" type="password" autocomplete="off" aria-label="Operator passcode" placeholder="Passcode" />
-        <button class="btn">UNLOCK</button>
-      </form>
-      <button id="relock" class="btn" hidden>LOCK</button>
-      <button id="kill-btn" class="btn btn-kill">ENGAGE GLOBAL KILL SWITCH</button>
+      <button id="relock" class="btn" hidden>Lock</button>
+      <button id="kill-btn" class="btn btn-stop">Stop all agents</button>
     </div>
-  </header>
+  </div>
+</header>
 
-  <div id="killed" class="killed" role="alert" hidden>
-    <b>The kill switch is on, so every call is refused.</b>
-    <div id="kill-reason"></div>
+<div id="killed" class="killed" role="alert" hidden>
+  <div class="shell">
+    <div class="why">
+      <svg viewBox="0 0 86 64" aria-hidden="true"><use href="#wings" /></svg>
+      <div>
+        <h2 id="kill-title">The kill switch is on</h2>
+        <p id="kill-reason"></p>
+        <p id="kill-left" hidden></p>
+      </div>
+    </div>
     <div id="reset-ask" class="actions">
-      <button id="reset-btn" class="btn">RESET KILL SWITCH</button>
-      <span id="reset-how" class="muted"></span>
+      <span id="reset-how" class="small" hidden>Or run <code>npx haltwing reset</code></span>
+      <button id="reset-btn" class="btn">Reset kill switch</button>
     </div>
     <div id="reset-confirm" class="actions" hidden>
-      <span>Let agents run again?</span>
-      <button id="reset-no" class="btn">KEEP STOPPED</button>
-      <button id="reset-yes" class="btn">YES, RESET</button>
+      <span>Agents will be able to act again.</span>
+      <button id="reset-no" class="btn">Keep stopped</button>
+      <button id="reset-yes" class="btn btn-main">Reset now</button>
     </div>
   </div>
-
-  <div class="grid">
-    <div class="card"><div class="label">Hourly Spend</div><div id="spend-hr" class="val">$0.00</div></div>
-    <div class="card"><div class="label">Daily Spend</div><div id="spend-day" class="val">$0.00</div></div>
-    <div class="card"><div class="label">Allowed Calls</div><div id="cnt-allow" class="val">0</div></div>
-    <div class="card"><div class="label">Blocked Calls</div><div id="cnt-block" class="val">0</div></div>
-  </div>
-
-  <h2>Airlock Pending Approvals</h2>
-  <p id="note" role="status"></p>
-  <div id="pending"><div id="no-pending" class="empty">No paused actions. Airlock standing by.</div></div>
-
-  <h2>Hash-Chained Audit Trail</h2>
-  <div class="card" style="padding:0;" id="audit"></div>
 </div>
+
+<main class="shell">
+  <p id="note" role="status" hidden></p>
+  <div class="columns">
+    <h2 id="waiting" aria-live="polite">Nothing waiting</h2>
+    <div id="pending"><div id="no-pending" class="empty">Calls that match an approval rule will stop here until you decide.</div></div>
+    <aside>
+      <section id="lockbox" class="panel lockbox" aria-labelledby="lock-title" hidden>
+        <h2><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><rect x="3.5" y="8.5" width="13" height="9" rx="2.5" /><path d="M6.5 8.5V6a3.5 3.5 0 0 1 7 0v2.5" /></svg><span id="lock-title">Locked</span></h2>
+        <p id="lock-text" class="small muted"></p>
+        <code id="lock-command" hidden>npx haltwing passcode</code>
+        <form id="lock" class="lock">
+          <input id="passcode" type="password" autocomplete="off" aria-label="Operator passcode" aria-describedby="lock-text lock-error" placeholder="Passcode" />
+          <button class="btn btn-main">Unlock</button>
+        </form>
+        <p id="lock-error" class="error small" role="alert" hidden></p>
+      </section>
+      <section class="panel totals" aria-labelledby="spend">
+        <h2 id="spend">Spend</h2>
+        <div class="spend"><div><span class="small muted">This hour</span><span id="spend-hr"></span></div><div class="bar"><div id="bar-hr"></div></div></div>
+        <div class="spend"><div><span class="small muted">Last 24 hours</span><span id="spend-day"></span></div><div class="bar"><div id="bar-day"></div></div></div>
+        <dl class="counts">
+          <div><dt class="small muted">Allowed calls</dt><dd id="cnt-allow">0</dd></div>
+          <div><dt class="small muted">Blocked calls</dt><dd id="cnt-block">0</dd></div>
+          <div><dt class="small muted">Errors, last 60s</dt><dd id="cnt-error">0</dd></div>
+        </dl>
+      </section>
+    </aside>
+  </div>
+  <section class="log" aria-labelledby="log">
+    <h2 id="log">Audit trail</h2>
+    <p class="small muted"><span id="log-about">Every decision gets logged here. Nothing yet.</span> To check the whole log, run <code>npx haltwing verify-audit</code></p>
+    <div id="audit"></div>
+  </section>
+</main>
 <script>
 // A click only counts on a button that has been in its place this long. Otherwise the second half of
 // a double-click, or a click on a card that just slid up, would decide a call nobody looked at.
@@ -209,6 +348,9 @@ let stats = null;
 let online = true;
 let confirming = false;
 let message = '';
+let lockError = '';
+let waiting = [];
+let polling = false;
 let messageUntil = 0;
 let asked = 0;
 let ignoreUpTo = 0;
@@ -276,6 +418,7 @@ function tell(text, ms = 10000) {
 async function unlock(event) {
   event.preventDefault();
   const input = document.getElementById('passcode');
+  lockError = '';
   try {
     if (operator.iterations < 600000) throw new Error('This proxy asked for a weak key. Not using it.');
     const base = await crypto.subtle.importKey('raw', utf8(input.value.normalize('NFKC')), 'PBKDF2', false, ['deriveBits']);
@@ -292,7 +435,9 @@ async function unlock(event) {
     signKeyFor = operator.publicKey;
     keepUnlocked();
   } catch (err) {
-    tell(err.name === 'NotSupportedError' ? 'This browser is too old to sign approvals. Update it.' : err.message);
+    // Stays until the next try, right under the box it is about.
+    lockError = err.name === 'NotSupportedError' ? 'This browser is too old to sign approvals. Update it.' : err.message;
+    change(renderLock);
   }
   input.value = '';
   refresh();
@@ -415,7 +560,8 @@ function put(node, key, value) {
   if (node[key] !== value) node[key] = value;
 }
 
-const RESULTS = { approved: 'APPROVED', denied: 'DENIED', killed: 'KILLED', timed_out: 'TIMED OUT, SO IT WAS REFUSED' };
+const RESULTS = { approved: 'Approved once', denied: 'Denied', killed: 'Agent killed', timed_out: 'Refused, because nobody answered' };
+const GONE = 'No longer waiting';
 
 const LOOKS = { 'LOOKS DANGEROUS': 'danger', 'CHECK FIRST': 'check', 'LOOKS ROUTINE': 'routine' };
 
@@ -431,17 +577,13 @@ function withNames(text) {
   return text.split('"').map((part, i) => i % 2 ? el('span', 'name', '"' + part + '"') : el('span', '', part));
 }
 
-function helpNode(h, id) {
+function factsNode(h) {
   const fact = (label, ...value) => [el('dt', '', label), el('dd', '', '', ...value)];
   const recent = h.recent.filter(c => c && c.tool).map(c => el('div', 'muted', c.tool + ', ' + c.when + ', ' + c.went));
-  return el('div', 'help', '',
-    el('div', 'approval-head', '', el('span', 'verdict', h.verdict), el('span', 'muted', id)),
-    el('p', 'does', '', ...withNames(h.does)),
-    ...(h.more ? [el('p', 'more', h.more)] : []),
-    el('dl', 'facts', '',
-      ...fact('Can you undo it?', el('b', '', h.undo)),
-      ...fact('Just before this', el('div', '', h.asked), ...recent),
-      ...fact('Approve only if', el('b', '', h.approveIf))));
+  return el('dl', 'facts', '',
+    ...fact('Can you undo it?', el('b', '', h.undo)),
+    ...fact('Just before this', el('div', '', h.asked), ...recent),
+    ...fact('Approve only if', el('b', '', h.approveIf)));
 }
 
 function addCard(a) {
@@ -451,47 +593,89 @@ function addCard(a) {
     node.onclick = () => decide(card, decision);
     return node;
   };
-  card.approve = button('APPROVE ONCE', 'btn-approve', 'approved');
-  card.deny = button('DENY', 'btn-deny', 'denied');
-  card.kill = button('KILL AGENT', 'btn-kill', 'killed');
-  card.more = el('button', 'btn', 'SHOW WHOLE CALL');
+  card.approve = button('Approve once', 'btn-approve wide', 'approved');
+  card.deny = button('Deny', 'btn-deny', 'denied');
+  card.kill = button('Kill agent', 'btn-kill', 'killed');
+  // Not the same button with another name, so that a click meant for this one can't approve anything.
+  card.unlock = el('button', 'btn btn-main wide', 'Unlock to approve');
+  card.unlock.onclick = () => $('passcode').focus();
+  card.more = el('button', 'btn whole-btn', 'Show whole call');
   card.more.hidden = !/ Fingerprint: [0-9a-f]{16}$/.test(a.redactedArgs);
   card.more.onclick = () => showWhole(card);
   card.text = el('pre', '', a.redactedArgs);
-  card.outcome = el('span', 'result', '');
+  card.outcome = el('p', 'outcome', '');
+  card.hint = el('p', 'hint', '');
+  card.time = el('b', '', '');
+  card.clock = el('div', 'clock', '', card.time, 'left to answer');
+  card.sentence = el('p', '', '');
   const severity = String(a.severity);
   const help = helpOf(a);
   card.look = 'approval-card' + (help ? ' ' + LOOKS[help.verdict] : '');
-  card.sentence = el('p', '', '');
+  const who = el('h3', '', a.agentId + ' wants to run ', el('code', '', a.toolName));
+  // It runs down by itself. Its proxy keeps the time that counts.
+  const [from, to] = [Date.parse(a.createdAt), Date.parse(a.expiresAt)];
+  const drain = el('div', '', '');
+  drain.style.animationDuration = Math.max(0, to - from) + 'ms';
+  drain.style.animationDelay = Math.min(0, from - Date.now()) + 'ms';
   card.node = el('div', card.look, '',
     el('div', 'top', '',
-      ...(help ? [helpNode(help, a.id)] : []),
+      el('div', 'now' + (help ? '' : ' plain'), '',
+        help ? el('div', '', '', el('span', 'verdict', help.verdict)) : who,
+        card.clock,
+        ...(help ? [el('p', 'does', '', ...withNames(help.does))] : []),
+        ...(help && help.more ? [el('p', 'more', help.more)] : [])),
       el('div', 'end', '', el('b', '', 'STOPPED'), card.sentence)),
-    el('div', 'approval-head', '',
-      el('div', '', '',
-        el('span', 'sev-' + severity, '[' + severity.toUpperCase() + ']'), ' Agent ', el('b', '', a.agentId), ' → tool ', el('b', '', a.toolName), ' on ', el('b', '', a.serverId)),
-      ...(help ? [] : [el('div', 'muted', a.id)])),
-    el('div', 'muted', a.ruleDescription),
-    card.text,
-    el('div', 'actions', '', card.approve, card.deny, card.kill, card.more, card.outcome));
+    ...(help ? [factsNode(help)] : []),
+    el('div', 'call', '',
+      el('div', 'call-head', '', ...(help ? [who] : []), el('span', 'sev sev-' + severity, severity.charAt(0).toUpperCase() + severity.slice(1))),
+      el('p', 'small muted', a.ruleDescription + '. Server: ' + a.serverId + '. Call: ' + a.id),
+      card.text, card.more),
+    el('div', 'act', '',
+      el('div', '', '', el('div', 'buttons', '', card.unlock, card.approve, card.deny, card.kill), card.hint), card.outcome),
+    el('div', 'drain', '', drain));
   cards.set(a.id, card);
   // Always at the end, whatever its date, because the ones above may be under someone's pointer.
   $('pending').append(card.node);
 }
 
+/** "0:47", or "" if a proxy of another version doesn't say until when. */
+function timeLeft(a) {
+  const seconds = Math.max(0, Math.ceil((Date.parse(a.expiresAt) - Date.now()) / 1000));
+  if (Number.isNaN(seconds)) return '';
+  const two = (n) => String(n).padStart(2, '0');
+  const [h, m, s] = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60];
+  return h ? h + ':' + two(m) + ':' + two(s) : m + ':' + two(s);
+}
+
 /** Only says that a call was stopped if the proxy that held it says so. */
 function finish(card, settled) {
-  card.result = RESULTS[settled?.status] || 'NO LONGER WAITING';
+  card.result = RESULTS[settled?.status] || GONE;
   card.stopped = typeof settled?.stopped === 'string' ? shown(settled.stopped) : '';
   card.doneAt = performance.now();
 }
 
 function renderCard(card) {
   const over = card.busy || Boolean(card.result);
+  const killed = Boolean(stats && stats.killed);
+  const hangs = silent.includes(card.approval.serverId);
+  const left = timeLeft(card.approval);
   put(card.node, 'className', card.look + (card.result ? ' done' : '') + (card.stopped ? ' stopped' : ''));
   put(card.sentence, 'textContent', card.stopped);
-  put(card.outcome, 'textContent', card.result || (silent.includes(card.approval.serverId) ? "ITS PROXY ISN'T ANSWERING" : ''));
-  put(card.approve, 'disabled', over || !signKey || !stats || stats.killed);
+  put(card.outcome, 'textContent', card.result);
+  put(card.outcome, 'className', 'outcome' + (card.result === RESULTS.approved ? ' ok' : ''));
+  put(card.time, 'textContent', left);
+  put(card.clock, 'hidden', !left);
+  put(card.clock, 'className', 'clock' + (/^0:(0\\d|1[0-5])$/.test(left) ? ' soon' : ''));
+  put(card.hint, 'className', 'hint' + (hangs && !card.result ? ' warn' : ''));
+  put(card.hint, 'textContent',
+    card.result ? 'This card goes away by itself.'
+    : hangs ? "Its proxy isn't answering."
+    : killed ? 'The kill switch is on. Reset it if you want to approve this call.'
+    : !operator ? 'Set a passcode first if you want to approve this call.'
+    : "If nobody answers, it's refused automatically.");
+  put(card.unlock, 'hidden', Boolean(card.result) || Boolean(signKey) || killed || !operator);
+  put(card.approve, 'hidden', !card.unlock.hidden);
+  put(card.approve, 'disabled', over || !signKey || !stats || killed);
   put(card.deny, 'disabled', over);
   put(card.kill, 'disabled', over);
 }
@@ -502,7 +686,7 @@ function renderCards(pending, history) {
   for (const a of pending) {
     const card = cards.get(a.id);
     if (!card) addCard(a);
-    else if (card.result === 'NO LONGER WAITING') card.result = ''; // Its proxy was just slow to answer.
+    else if (card.result === GONE) card.result = ''; // Its proxy was just slow to answer.
   }
   const now = performance.now();
   for (const [id, card] of cards) {
@@ -514,59 +698,193 @@ function renderCards(pending, history) {
     if (!waiting.has(id) && card.result && age > (pointerOnCards ? KEEP_DONE_MAX_MS : card.stopped ? KEEP_STOPPED_MS : KEEP_DONE_MS)) {
       card.node.remove();
       cards.delete(id);
-      for (const button of [card.approve, card.deny, card.kill, card.more]) movedAt.delete(button);
+      for (const button of [card.unlock, card.approve, card.deny, card.kill, card.more]) movedAt.delete(button);
     } else {
       renderCard(card);
     }
   }
   put($('no-pending'), 'hidden', cards.size > 0);
+  put($('no-pending'), 'textContent', stats.killed
+    ? 'The kill switch is on, so every call is refused.'
+    : 'Calls that match an approval rule will stop here until you decide.');
+  put($('waiting'), 'textContent', !pending.length ? 'Nothing waiting' : pending.length + (pending.length === 1 ? ' call' : ' calls') + ' waiting for you');
 }
 
 function renderNote() {
-  const standing = !online
-    ? "Can't reach Haltwing. What you see here is out of date. Is the AI app still running?"
-    : !operator
-      ? 'No operator passcode yet, so calls can only be denied. Run: haltwing passcode'
-      : passcodeChanged
-        ? 'The passcode was changed, but this proxy still expects the old one. Quit and reopen your AI apps.'
-      : signKey ? '' : 'Locked. Enter your passcode to approve calls or reset the kill switch.';
-  put($('note'), 'textContent', message && performance.now() < messageUntil ? message : standing);
+  const text = message && performance.now() < messageUntil ? message
+    : online ? '' : "Lost the connection to Haltwing. What you see below is out of date. Is the AI app still running?";
+  put($('note'), 'textContent', text);
+  put($('note'), 'hidden', !text);
+}
+
+/** Next to the waiting card, and louder while one waits. */
+function renderLock() {
+  const killed = Boolean(stats && stats.killed);
+  put($('lockbox'), 'hidden', Boolean(signKey) || !stats);
+  put($('lockbox'), 'className', 'panel lockbox' + (waiting.length || killed ? ' urgent' : ''));
+  put($('lock'), 'hidden', !operator);
+  put($('lock'), 'className', 'lock' + (lockError ? ' wrong' : ''));
+  put($('lock-command'), 'hidden', Boolean(operator));
+  const [title, text] =
+    !operator ? ['Set a passcode to approve calls', 'It proves an approval came from you and not from an agent. Until you have one, calls can only be denied. Run this in your own terminal:']
+    : passcodeChanged ? ['The passcode was changed', 'This proxy still expects the old one. Quit and reopen your AI apps.']
+    : killed ? ['Locked', 'Enter your passcode to reset the kill switch.']
+    : waiting.length ? ["Locked, so you can't approve yet", 'Enter your passcode first. You can deny or kill without it.']
+    : ['Locked', 'Unlock now, so you can approve as soon as a call comes in. You can deny calls and stop agents without it. It locks itself after 10 minutes without an approval.'];
+  put($('lock-title'), 'textContent', title);
+  put($('lock-text'), 'textContent', text);
+  put($('lock-error'), 'textContent', lockError);
+  put($('lock-error'), 'hidden', !lockError);
+}
+
+/** What is known to have turned it on, in words. Anything else is shown as it is. */
+function whyKilled(reason) {
+  const call = /^Operator killed agent via Airlock approval \\S+ \\((.+)\\)$/.exec(reason);
+  if (call) return 'Kill agent was pressed on a ' + call[1] + ' call.';
+  return reason === 'Manual dashboard kill switch engaged' ? 'They were stopped on this page.'
+    : reason === 'Manual CLI kill switch engaged' ? 'They were stopped with haltwing kill.' : reason;
 }
 
 function renderKill() {
   const killed = Boolean(stats && stats.killed);
-  if (!killed) confirming = false;
-  put($('status-pill'), 'textContent', !online ? 'NO CONNECTION' : killed ? 'KILLED' : 'ARMED');
-  put($('status-pill'), 'className', 'pill ' + (!online ? 'pill-lost' : killed ? 'pill-killed' : 'pill-armed'));
+  if (!killed || !signKey) confirming = false;
+  put($('status-pill'), 'textContent', !online ? 'Not connected' : killed ? 'Stopped' : 'Armed');
+  put($('status-pill'), 'className', 'pill' + (!online ? ' pill-lost' : killed ? ' pill-killed' : ''));
   // A cap that tripped here may have stopped only this one, and then the button still has something to do.
-  const allStopped = killed && online && everyoneStopped;
-  put($('kill-btn'), 'textContent', allStopped ? 'KILL SWITCH IS ON' : 'ENGAGE GLOBAL KILL SWITCH');
-  put($('kill-btn'), 'disabled', allStopped);
+  put($('kill-btn'), 'hidden', killed && online && everyoneStopped);
   put($('killed'), 'hidden', !killed);
-  put($('kill-reason'), 'textContent', killed ? 'Why: ' + shown(stats.killReason || 'no reason given') + (notStopped ? '\\n' + notStopped + ' Quit the apps that use them.' : '') : '');
+  put($('kill-title'), 'textContent', everyoneStopped && !notStopped ? 'All agents are stopped' : 'The kill switch is on, so every call is refused');
+  put($('kill-reason'), 'textContent', killed ? shown(whyKilled(stats.killReason || 'No reason was given.')) : '');
+  put($('kill-left'), 'textContent', notStopped ? shown(notStopped) + ' Quit the apps that use them.' : '');
+  put($('kill-left'), 'hidden', !notStopped);
   put($('reset-ask'), 'hidden', confirming);
   put($('reset-confirm'), 'hidden', !confirming);
   put($('reset-btn'), 'disabled', !signKey);
-  put($('reset-how'), 'textContent', signKey ? '' : 'Unlock with your passcode first, or run: npx haltwing reset');
+  put($('reset-btn'), 'textContent', signKey ? 'Reset kill switch' : 'Unlock below to reset');
+  put($('reset-how'), 'hidden', Boolean(signKey));
 }
 
-function esc(s) {
-  return shown(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const WINGS = '<path id="w" d="M0 2 10 10 13.5 21 2 13zM2 17 12.5 24 14 28H6z"/><use href="#w" transform="matrix(-1 0 0 1 32 0)"/>';
+const svgIcon = (inside) => 'data:image/svg+xml,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">' + inside + '</svg>');
+
+/** For someone who is in another window: the tab says that a call waits, and for how long. */
+function renderTab() {
+  const killed = Boolean(stats && stats.killed);
+  const next = waiting.map(timeLeft).filter(Boolean).sort((a, b) => a.length - b.length || (a < b ? -1 : 1))[0] || '';
+  const n = online ? waiting.length : 0;
+  const title = !online ? 'Not connected | Haltwing'
+    : n ? (next + ' ' + (n === 1 ? 'Call' : n + ' calls') + ' waiting | Haltwing').trim()
+    : killed ? 'Stopped | Haltwing' : 'Haltwing';
+  if (document.title !== title) document.title = title;
+  put($('icon'), 'href',
+    n ? svgIcon('<circle cx="16" cy="16" r="16" fill="#f59e0b"/><text x="16" y="23.5" font-family="system-ui,sans-serif" font-size="22" font-weight="800" text-anchor="middle" fill="#08080a">' + (n > 9 ? '9+' : n) + '</text>')
+    : killed && online ? svgIcon('<circle cx="16" cy="16" r="16" fill="#ef4444"/><rect x="9" y="9" width="14" height="14" rx="2" fill="#08080a"/>')
+    : svgIcon('<g fill="' + (online ? '#ff5500' : '#83838e') + '">' + WINGS + '</g>'));
 }
 
-let auditHtml = '';
+/** "$0.42". Less than a cent isn't nothing, so it says so. */
+const money = (usd) => usd > 0 && usd < 0.01 ? 'under $0.01' : '$' + usd.toFixed(2);
+
+function renderSpend(id, usd, max) {
+  const ratio = max > 0 ? Math.min(1, usd / max) : 0;
+  if ($('spend-' + id).title !== '$' + usd.toFixed(4)) {
+    $('spend-' + id).title = '$' + usd.toFixed(4);
+  }
+  const text = money(usd) + ' of $' + max.toFixed(2);
+  if ($('spend-' + id).textContent !== text) {
+    $('spend-' + id).textContent = '';
+    $('spend-' + id).append(el('b', '', money(usd)), el('span', 'small muted', ' of $' + max.toFixed(2)));
+  }
+  $('bar-' + id).style.width = ratio * 100 + '%';
+  put($('bar-' + id), 'className', ratio >= 0.9 ? 'full' : ratio >= 0.7 ? 'most' : '');
+}
+
+/** "You", or "@ana in Slack". */
+function person(by) {
+  const chat = /^(slack|telegram):(.+)$/.exec(by);
+  if (by === 'operator:dashboard' || by === 'operator:web') return 'You';
+  return chat ? chat[2] + ' in ' + (chat[1] === 'slack' ? 'Slack' : 'Telegram') : String(by || 'Someone');
+}
+
+const WHY_REFUSED = {
+  KILLSWITCH_ACTIVE: 'the kill switch is on', LOOP_DETECTED: 'the same call again and again', SERVER_PAUSED: 'paused after errors',
+  SPEND_HOURLY_EXCEEDED: 'hourly cap reached', SPEND_DAILY_EXCEEDED: 'daily cap reached',
+};
+
+/** What a line of the log means. The code behind it, and everything else, is one click away. */
+function meaning(e) {
+  const d = e.details || {};
+  const why = Object.hasOwn(WHY_REFUSED, String(d.code)) ? ', ' + WHY_REFUSED[d.code] : '';
+  switch (e.event) {
+    case 'SCHEMA_PINNED': return 'Tools checked and remembered';
+    case 'SCHEMA_RUGPULL_BLOCKED':
+      return d.violations ? 'Blocked, its tools changed'
+        : /^Tool not present/.test(d.reason) ? "Blocked, it isn't a known tool"
+        : /^The login server/.test(d.reason) ? 'Blocked, the login server changed' : 'Blocked, its tools are not trusted';
+    case 'TOOL_ALLOWED': return 'Allowed';
+    case 'TOOL_DENIED': return d.ruleId ? 'Blocked by a rule' : "Blocked, it couldn't be checked";
+    case 'APPROVAL_REQUESTED': return 'Held';
+    case 'APPROVAL_DECIDED':
+      return d.decision === 'timed_out' ? 'Blocked, nobody answered'
+        : d.decidedBy === 'system:client-gone' ? 'Blocked, the app stopped waiting'
+        : d.decidedBy === 'system:proxy-stopped' ? 'Blocked, Haltwing was closed'
+        : d.decision === 'approved' ? person(d.decidedBy) + ' approved it'
+        : d.decision === 'denied' ? person(d.decidedBy) + ' denied it'
+        : d.decision === 'killed' ? person(d.decidedBy) + ' killed the agent' : 'Decided';
+    case 'CIRCUIT_TRIPPED': return 'Blocked' + why;
+    case 'KILLSWITCH_ENGAGED': return 'All agents were stopped';
+    case 'KILLSWITCH_RESET': return 'You reset the kill switch';
+    case 'LLM_REQUEST_ALLOWED': return d.upstreamStatus ? 'Model request failed (' + d.upstreamStatus + ')' : 'Model request allowed';
+    case 'LLM_REQUEST_BLOCKED': return 'Model request blocked' + why;
+  }
+  return String(e.event);
+}
+
+const clockTime = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+const dayAndTime = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+
+/** Local time, with the day if it wasn't today. */
+function when(timestamp) {
+  const at = new Date(timestamp);
+  if (Number.isNaN(at.getTime())) return String(timestamp);
+  return (at.toDateString() === new Date().toDateString() ? clockTime : dayAndTime).format(at);
+}
+
+function logRow(e) {
+  const d = e.details || {};
+  const about = [d.toolName, d.model, d.toolCount && d.toolCount + ' tools', d.serverId, typeof d.costUsd === 'number' && money(d.costUsd)].filter(Boolean).join(' · ');
+  const fact = (label, value) => [el('dt', '', label), el('dd', '', String(value))];
+  const arrow = $('arrow').cloneNode(true);
+  arrow.removeAttribute('id');
+  return el('details', 'log-row', '',
+    el('summary', '', '',
+      el('time', '', when(e.timestamp)), el('span', 'dec dec-' + e.decision, meaning(e)),
+      el('span', 'subject code muted', about), el('span', 'agent muted', e.agentId), arrow),
+    el('div', 'entry code', '',
+      el('pre', '', JSON.stringify(e.details, null, 2)),
+      el('dl', '', '',
+        ...fact('event', e.event + ', ' + e.decision), ...fact('time', e.timestamp), ...fact('entry', e.seq + ' in workspace ' + e.workspace + ', by ' + e.agentId),
+        ...fact('previous hash', e.prevHash), ...fact('hash', e.hash))));
+}
+
+const rows = new Map();
+/** Only adds what is new, so an entry you opened stays open. */
 function renderAudit(audit) {
-  const html = !audit.length
-    ? '<div class="empty" style="border:none;">No audit events recorded yet.</div>'
-    : audit.map(e => \`
-        <div class="log-row">
-          <div class="muted">\${esc(e.timestamp.slice(11,19))}</div>
-          <div>\${esc(e.event)}</div>
-          <div class="dec-\${esc(e.decision)}">\${esc(e.decision)}</div>
-          <div class="muted" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">\${esc(JSON.stringify(e.details))}</div>
-        </div>
-      \`).join('');
-  if (html !== auditHtml) $('audit').innerHTML = auditHtml = html;
+  const now = new Set(audit.map(e => e.hash));
+  for (const [hash, row] of rows) {
+    if (now.has(hash)) continue;
+    row.remove();
+    rows.delete(hash);
+  }
+  for (const e of [...audit].reverse()) {
+    if (rows.has(e.hash)) continue;
+    const row = logRow(e);
+    rows.set(e.hash, row);
+    $('audit').prepend(row);
+  }
+  put($('log-about'), 'textContent', !audit.length
+    ? 'Every decision gets logged here. Nothing yet.'
+    : 'The latest ' + audit.length + (audit.length === 1 ? ' entry' : ' entries') + '. Each one is chained to the one before it by its hash.');
 }
 
 function render(data) {
@@ -582,14 +900,18 @@ function render(data) {
     signKey = null;
     clearTimeout(relockTimer);
   }
-  put($('lock'), 'hidden', !operator || Boolean(signKey));
+  waiting = data.pending;
   put($('relock'), 'hidden', !signKey);
   renderNote();
   renderKill();
-  put($('spend-hr'), 'textContent', '$' + stats.spendHourUsd.toFixed(4) + ' / $' + stats.maxSpendHourUsd.toFixed(2));
-  put($('spend-day'), 'textContent', '$' + stats.spendDayUsd.toFixed(4) + ' / $' + stats.maxSpendDayUsd.toFixed(2));
+  renderLock();
+  renderSpend('hr', stats.spendHourUsd, stats.maxSpendHourUsd);
+  renderSpend('day', stats.spendDayUsd, stats.maxSpendDayUsd);
   put($('cnt-allow'), 'textContent', String(stats.totalAllowed));
   put($('cnt-block'), 'textContent', String(stats.totalBlocked));
+  put($('cnt-block'), 'className', stats.totalBlocked ? 'sev-critical' : '');
+  put($('cnt-error'), 'textContent', String(stats.recentErrorCount));
+  put($('cnt-error'), 'className', stats.recentErrorCount ? 'sev-high' : '');
   renderCards(data.pending, data.history);
   renderAudit(data.audit);
 }
@@ -612,13 +934,32 @@ async function refresh() {
     else {
       renderNote();
       renderKill();
+      for (const card of cards.values()) renderCard(card);
     }
+    renderTab();
   });
 }
 
 async function poll() {
-  await refresh();
-  setTimeout(poll, 500);
+  if (polling) return;
+  polling = true;
+  try {
+    await refresh();
+  } finally {
+    polling = false;
+  }
+}
+
+// Browsers may slow down the timers of a page in the background. A worker's timer keeps its pace.
+function keepPolling() {
+  const again = () => poll().then(() => setTimeout(again, 500));
+  try {
+    const ticker = new Worker(URL.createObjectURL(new Blob(['setInterval(() => postMessage(0), 500)'])));
+    ticker.onmessage = poll;
+    ticker.onerror = again;
+  } catch {
+    again();
+  }
 }
 
 $('lock').onsubmit = unlock;
@@ -629,6 +970,7 @@ $('reset-no').onclick = () => askReset(false);
 $('reset-yes').onclick = reset;
 $('pending').onpointerenter = () => { pointerOnCards = true; };
 $('pending').onpointerleave = () => { pointerOnCards = false; };
+keepPolling();
 poll();
 </script>
 </body>

@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.1
+
+The local dashboard has a new look, and it is harder to miss a call that waits for you. What gets held, blocked or allowed has not changed.
+
+### How to upgrade
+
+- **If you ran `haltwing setup`:** run `npx haltwing@latest setup`, then restart your AI apps.
+- **Otherwise:** use `haltwing@0.3.1` where you start it, and restart it.
+
+Your config, passcode, pinned tools and audit log carry over.
+
+### New
+
+- **The dashboard looks like the console on haltwing.com.** The audit trail says what happened in plain words, in your local time. Click an entry for its details.
+- **A held call has a large countdown.** The title and icon of the browser tab show it too, so you can see it from another tab.
+- **It is clear when the page is locked.** The passcode box is next to the held call, and **Unlock to approve** takes you there. Deny and Kill agent work without the passcode, as before.
+- **"Wrong passcode." stays until you try again.** It used to go away after 10 seconds.
+- Deny is red, and Kill agent has a red outline.
+
+The page still loads nothing from the internet. It includes the Host Grotesk font (SIL Open Font License, see `LICENSE-HostGrotesk.txt`).
+
 ## 0.3.0
 
 A held call now tells you what it would do, so you can decide. This release also fixes what people ran into first in 0.2.1: `setup` stopping while Claude Code is open, and wrong totals in the dashboard.

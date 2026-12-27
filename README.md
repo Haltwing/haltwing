@@ -14,7 +14,7 @@ Stop destructive tool calls (`DROP TABLE`, rogue Stripe refunds, `.env` exfiltra
    - Drop-in OpenAI/Anthropic HTTP proxy + MCP identical-call loop detector, which refuses only the repeated call.
    - Enforces real-time hourly/daily USD caps, also when many requests are sent at once (one last request can go past a cap), pauses on `429` retry storms, for longer each time they go on, and supports a global instant `haltwing kill` switch.
 3. **Fail-Closed Human Airlock (Web Console + Telegram + Slack)**
-   - Holds high-risk tool calls (`DROP TABLE`, `DELETE FROM`, Stripe refunds, bulk emails) open until a human clicks **`[APPROVE ONCE]`**, **`[DENY]`**, or **`[KILL AGENT]`**.
+   - Holds high-risk tool calls (`DROP TABLE`, `DELETE FROM`, Stripe refunds, bulk emails) open until a human clicks **`Approve once`**, **`Deny`** or **`Kill agent`**.
    - Says what the call would do, if you can undo it and when to approve it, worked out locally with fixed rules (no AI). See [What a held call tells you](#what-a-held-call-tells-you).
    - **Telegram 1-tap phone approvals** work via outbound polling (zero ngrok/port forwarding needed), with strict chat-ID authorization.
    - **Slack Interactive Webhooks** (`POST /api/webhooks/slack`) verify HMAC-SHA256 `X-Slack-Signature` headers.
@@ -87,7 +87,7 @@ Approve only if    you asked for this table to be deleted, and you have a backup
 
 The raw call is always below it. The help comes from the call itself, so it can't know what the server really does with it. If a call does several things, it names the worst and says that there is more.
 
-After **DENY**, **KILL AGENT** or no answer, the card says **STOPPED** and what never reached the server. The agent is told that a person said no, and not to try it another way.
+After **Deny**, **Kill agent** or no answer, the card says **STOPPED** and what never reached the server. The agent is told that a person said no, and not to try it another way.
 
 ### Who can approve
 
@@ -137,7 +137,7 @@ npm run demo:rugpull
 # Demo 2: Agent runs SELECT (allowed) then attempts DROP TABLE users -> Held at Airlock
 npm run demo:droptable
 
-# Demo 2 (Interactive Browser UI): Click [DENY] or [KILL AGENT] at http://127.0.0.1:8788 ([APPROVE] needs `haltwing passcode` first)
+# Demo 2 (Interactive Browser UI): Click [Deny] or [Kill agent] at http://127.0.0.1:8788 ([Approve once] needs `haltwing passcode` first)
 node dist/examples/demo-drop-table.js --interactive
 
 # Demo 3: Agent enters an infinite 429 retry storm -> Haltwing stops sending its calls
