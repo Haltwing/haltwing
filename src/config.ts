@@ -85,6 +85,7 @@ export const DEFAULT_CONFIG: HaltwingConfig = {
   telegramChatId: process.env.HALTWING_TELEGRAM_CHAT_ID ?? "",
   controlPlaneWebhookUrl: process.env.HALTWING_WEBHOOK_URL ?? "",
   developerName: "",
+  touchId: true,
   circuitBreaker: {
     maxSpendUsdPerHour: 10.0,
     maxSpendUsdPerDay: 50.0,
@@ -196,6 +197,7 @@ function configProblems(config: HaltwingConfig): string[] {
     need(isText(config[key]), `${key} must be text`);
   }
   need(typeof config.developerName === "string" && config.developerName.length <= 60, "developerName must be text of up to 60 characters");
+  need(typeof config.touchId === "boolean", "touchId must be true or false");
   need(Number.isInteger(config.airlockPort) && config.airlockPort >= 0 && config.airlockPort < 65536, "airlockPort must be a port number");
   const { approvalTimeoutMs } = config;
   // Node turns a longer timer into an instant one.

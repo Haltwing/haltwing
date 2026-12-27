@@ -31,7 +31,7 @@ Stop destructive tool calls (`DROP TABLE`, rogue Stripe refunds, `.env` exfiltra
 # Shows the changes and asks first. Undo with: npx haltwing setup --undo
 npx haltwing setup
 
-# Set the passcode that approving a call needs. Run it yourself, not through your agent.
+# Without Touch ID: set the passcode that approving a call needs. Run it yourself, not through your agent.
 npx haltwing passcode
 
 # Audit your existing Claude Desktop / Cursor / local mcp.json configs
@@ -49,7 +49,7 @@ npx haltwing mcp-http --name remote-crm --upstream https://remote-mcp.example.co
 # Run the drop-in OpenAI / Anthropic spend & 429 loop proxy
 npx haltwing llm-proxy --upstream https://api.openai.com --port 8787
 
-# Stop every agent, from any folder. Lifting it again asks for your passcode.
+# Stop every agent, from any folder. Lifting it again asks for your finger or your passcode.
 npx haltwing kill "Investigating rogue loop"
 npx haltwing reset
 
@@ -93,7 +93,13 @@ After **Deny**, **Kill agent** or no answer, the card says so, and what never re
 
 ### Who can approve
 
-Approving a held call or resetting the kill switch needs a signature made from your passcode. Only the public key is stored, so an agent that can reach the local API or read your files can't approve its own calls. Denying and stopping never need a passcode.
+**On a Mac with Touch ID,** `haltwing setup` offers to turn it on. When a call is held, a popup of macOS shows the start of the call and asks for your finger, in front of whatever you are doing. **Deny** denies it, and **See the whole call** opens the dashboard. If nobody answers, the call stays held until its time is up, and is refused then. At most 3 popups a minute open by themselves. Further calls wait in the dashboard. You need no passcode, also not to reset the kill switch: that asks for your finger or the password of your Mac. `"touchId": false` in the config turns it off.
+
+**Everywhere else,** and when Touch ID can't be used, for example with the lid closed, approving a held call or resetting the kill switch needs a signature made from your passcode. Only the public key is stored.
+
+Either way, an agent that can reach the local API or read your files can't approve its own calls with them. Denying and stopping need neither.
+
+A finger or a passcode proves that a person approved. Neither protects against a program that changes Haltwing's own files.
 
 An agent that can run any command as you can still go around Haltwing, for example by editing the app's MCP config or talking to your database directly. If that matters, run the agent in a container or as another user. The full list of limits is at [haltwing.com/docs/security](https://haltwing.com/docs/security).
 
@@ -131,7 +137,7 @@ Then commit the files. Nothing in them is secret or belongs to one computer.
 npx haltwing@latest setup <folder of the project>
 ```
 
-This says in plain words what the project adds, asks, and sets up their own Haltwing with their own passcode. It starts nothing of the project. Don't run `npx` inside a copy of a project that you don't trust yet: npx may then start a program that the project brings along.
+This says in plain words what the project adds, asks, and sets up their own Haltwing with their own Touch ID or passcode. It starts nothing of the project. Don't run `npx` inside a copy of a project that you don't trust yet: npx may then start a program that the project brings along.
 
 ```json
 {

@@ -132,7 +132,7 @@ export class McpStdioProxy {
       const { airlockPort } = this.options.config;
       const moved = airlockPort !== 0 && !this.uiHandle.url.endsWith(`:${airlockPort}`);
       this.log(`Airlock dashboard live at ${this.uiHandle.url}${moved ? ` (port ${airlockPort} was in use)` : ""}`);
-      if (!this.operator.record()) this.log("No operator passcode yet, so held calls can only be denied. Run: haltwing passcode");
+      if (!this.operator.record() && !this.airlock.touchId.on) this.log("No operator passcode yet, so held calls can only be denied. Run: haltwing passcode");
     }
 
     const { team } = this.options;

@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.5.0
+
+On a Mac with Touch ID you can approve a held call with your finger, without a passcode. What gets held, blocked or allowed has not changed.
+
+### How to upgrade
+
+- **If you ran `haltwing setup`:** run `npx haltwing@latest setup`, say yes to Touch ID, then restart your AI apps.
+- **Otherwise:** use `haltwing@0.5.0` where you start it, and restart it. To turn on Touch ID, run `npx haltwing@latest setup` as well.
+
+Your config, passcode, pinned tools and audit log carry over. A passcode you already have keeps working next to Touch ID.
+
+### New
+
+- **When a call is held, a popup of macOS asks for your finger,** in front of whatever you are doing. It shows the start of the real call, and says if there is more. Your finger approves that one call. **Deny** denies it. **See the whole call** opens the dashboard.
+- **No answer is never a yes.** If the popup is closed, crashes or can't open, the call stays held for the dashboard, Slack or Telegram until its time is up.
+- **`haltwing setup` turns it on, after asking.** It makes a small app in `~/.haltwing/touch-id`, on your Mac, with the tools that come with macOS. Nothing is downloaded. `setup --undo` removes it, and `"touchId": false` in the config turns it off.
+- **You need no passcode then,** also not to lift the kill switch: `haltwing reset` and the button in the dashboard ask for your finger or the password of your Mac. Setting a first passcode asks for that too, so an agent can't set one and approve with it.
+- **One popup at a time,** also when many servers run. At most 3 a minute open by themselves. Later calls wait in the dashboard, where **Approve with Touch ID** asks for one.
+- **You choose how often the dashboard asks for your passcode:** every time, or after 10 minutes, 30 minutes or 1 hour without an approval. The choice is next to the passcode. **It is 30 minutes unless you change it, and was 10 before.** Time that your computer sleeps counts now too. Every held call still needs its own click.
+- **Without Touch ID, approving works as before.** On Linux, on Windows, over a remote connection or with the lid closed, the passcode works as before. The dashboard says why Touch ID can't be used.
+- The audit log says `operator:touch-id` for calls answered in the popup. `GET /api/state` has a new field `touchId`, and there is a new endpoint `POST /api/approvals/:id/touch-id`.
+
+A finger proves that a person approved. It doesn't protect against a program that can change Haltwing's own files, and neither does the passcode.
+
 ## 0.4.0
 
 A team can now share rules, and the tools of its MCP servers, by committing them to its repository. In a project without a `.haltwing` folder, what gets held, blocked or allowed has not changed.

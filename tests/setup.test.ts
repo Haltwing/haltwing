@@ -228,6 +228,109 @@ test("the passcode is never shown while typing it, and only works in a terminal"
   assert.equal(run("verify-audit").code, 0);
 });
 
+// ---- Touch ID
+
+/** The commands of macOS that `setup` uses, as far as it needs them. The app they make always says "approved". */
+function fakeMac(home: string, env: Record<string, string | undefined>, touchId = "true") {
+  const bin = path.join(home, "mac");
+  fs.mkdirSync(bin);
+  const tool = (name: string, body: string) => fs.writeFileSync(path.join(bin, name), `#!/bin/bash\n${body}\n`, { mode: 0o755 });
+  tool("osascript", `echo ${touchId}`);
+  tool("osacompile", `mkdir -p "$4/Contents/MacOS" "$4/Contents/Resources"; cp "$5" "$4/Contents/Resources/script"; echo '{}' > "$4/Contents/Info.plist"
+printf '#!/bin/bash\\nif [ -n "$HW_CHECK" ]; then echo "{\\\\"answer\\\\":\\\\"available\\\\"}"; else echo "$HW_REASON" >> "%s"; echo "{\\\\"answer\\\\":\\\\"approved\\\\"}"; fi\\n' "${path.join(home, "asked")}" > "$4/Contents/MacOS/applet"; chmod +x "$4/Contents/MacOS/applet"`);
+  tool("sips", `cp "$4" "$6"`);
+  tool("plutil", `[ "$2" = json ] && echo '{"CFBundleIconName":"x","NSCameraUsageDescription":"x"}'; exit 0`);
+  tool("codesign", "exit 0");
+  env.PATH = `${bin}${path.delimiter}${env.PATH}`;
+  return { tool, app: path.join(home, ".haltwing", "touch-id", "Haltwing.app"), asked: () => { try { return fs.readFileSync(path.join(home, "asked"), "utf8"); } catch { return ""; } } };
+}
+
+const onlyOnMac = process.platform === "darwin" ? false : "Touch ID is a thing of the Mac";
+const oneServer = (write: (rel: string, value: unknown) => string) => write(".cursor/mcp.json", { mcpServers: { a: { command: "node", args: ["a.js"] } } });
+
+test("setup turns on Touch ID after a yes, needs no passcode then, and undo takes it back", { skip: onlyOnMac }, (t) => {
+  const { home, write, run, env } = fakeHome(t);
+  const file = oneServer(write);
+  const before = fs.readFileSync(file, "utf8");
+  const mac = fakeMac(home, env);
+  const dry = run("setup", "--dry-run");
+  assert.match(dry.out, /would also turn on Touch ID/);
+  assert.ok(!fs.existsSync(path.join(home, ".haltwing")));
+
+  const done = run("setup", "--yes");
+  assert.equal(done.code, 0, done.out);
+  assert.match(done.out, /Touch ID is on/);
+  assert.match(done.out, /You need no passcode/);
+  assert.doesNotMatch(done.out, /Still to do|can only be denied/);
+  assert.ok(fs.existsSync(mac.app));
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(mac.app, "Contents/Info.plist"), "utf8")), { CFBundleName: "Haltwing", CFBundleIdentifier: "com.haltwing.touchid", LSUIElement: true });
+  assert.match(fs.readFileSync(path.join(mac.app, "Contents/Resources/script"), "utf8"), /evaluatePolicyLocalizedReasonReply/);
+  assert.match(run("setup").out, /Nothing needed changing/, "asks nothing the second time");
+  assert.equal(mac.asked(), "", "and nobody was asked for a finger");
+
+  // With the lid closed it stays on.
+  mac.tool("osascript", "echo false");
+  assert.equal(run("setup", "--yes").code, 0);
+  assert.ok(fs.existsSync(mac.app));
+
+  const undone = run("setup", "--undo", "--yes");
+  assert.match(undone.out, /Touch ID is off again/);
+  assert.ok(!fs.existsSync(path.dirname(mac.app)));
+  assert.equal(fs.readFileSync(file, "utf8"), before);
+});
+
+test("without Touch ID, with the setting off or when the app can't be made, setup asks for a passcode as before", { skip: onlyOnMac }, (t) => {
+  const { home, write, run, env } = fakeHome(t);
+  oneServer(write);
+  const mac = fakeMac(home, env, "false");
+  assert.match(run("setup", "--yes").out, /run `haltwing passcode` in a terminal/);
+
+  mac.tool("osascript", "echo true");
+  mac.tool("codesign", "echo no such thing >&2; exit 1");
+  const failed = run("setup", "--yes");
+  assert.equal(failed.code, 0, failed.out);
+  assert.match(failed.out, /couldn't be turned on.*no such thing/s);
+  assert.match(failed.out, /run `haltwing passcode` in a terminal/);
+  assert.deepEqual(fs.readdirSync(path.dirname(mac.app)), [], "nothing half made is left");
+
+  mac.tool("codesign", "exit 0");
+  const config = path.join(home, ".haltwing", "haltwing.config.json");
+  fs.writeFileSync(config, JSON.stringify({ ...read(config), touchId: false }));
+  const off = run("setup", "--yes");
+  assert.match(off.out, /Touch ID stays off, because of "touchId": false/);
+  assert.match(off.out, /run `haltwing passcode` in a terminal/);
+  assert.ok(!fs.existsSync(mac.app));
+  fs.writeFileSync(config, JSON.stringify({ ...read(config), touchId: "no" }));
+  assert.match(run("setup", "--yes").out, /touchId must be true or false/);
+});
+
+test("in a terminal setup asks first, and with Touch ID on a first passcode needs a person too", { skip: onlyOnMac }, (t) => {
+  const { home, write, run, env } = fakeHome(t);
+  if (spawnSync("python3", ["-c", "import pty"]).status !== 0) return t.skip("needs python3");
+  oneServer(write);
+  const mac = fakeMac(home, env);
+  const type = (steps: string, ...args: string[]) =>
+    spawnSync("python3", ["-c", TYPE_INTO_TERMINAL, steps, process.execPath, CLI, ...args], { cwd: home, env, encoding: "utf8" }).stdout;
+  const passcode = "characters:=>correct horse battery|Again:=>correct horse battery";
+  const no = type(`server? [Y/n]=>y|Touch ID? [Y/n]=>n|${passcode}`, "setup");
+  assert.match(no, /Passcode set/, no);
+  assert.ok(!fs.existsSync(mac.app));
+
+  fs.rmSync(path.join(home, ".haltwing", "operator.json"));
+  const yes = type("Touch ID? [Y/n]=>y", "setup");
+  assert.match(yes, /Touch ID is on/, yes);
+  assert.match(yes, /Restart your AI apps/);
+  assert.doesNotMatch(yes, /New passcode/);
+
+  assert.match(type(passcode, "passcode"), /asks if this is you[^]*Passcode set[^]*Restart your AI apps/);
+  assert.match(mac.asked(), /^set a first passcode/);
+  run("kill");
+  assert.match(type("Enter to use Touch ID:=>correct horse battery", "reset"), /Kill switch cleared/);
+  run("kill");
+  assert.match(type("Enter to use Touch ID:=>", "reset"), /A popup asks[^]*Kill switch cleared/);
+  assert.match(mac.asked(), /let your agents run again/);
+});
+
 // ---- An app that is open while setup runs
 
 /** A Claude Code config, and a way to change it as the app does while it is open. */

@@ -23,6 +23,8 @@ export interface OperatorRecord {
 export interface Clearance {
   clearedAt: string;
   signature: string;
+  /** Set if a proxy signed it after a person said yes in its popup, instead of the operator with a passcode. */
+  proxyKey?: string;
 }
 
 export const MIN_PASSCODE_LENGTH = 12;
@@ -39,7 +41,7 @@ function signingKey(passcode: string, salt: string, iterations: number): crypto.
   return crypto.createPrivateKey({ key: Buffer.concat([PKCS8_ED25519, seed]), format: "der", type: "pkcs8" });
 }
 
-const rawPublicKey = (key: crypto.KeyObject) =>
+export const rawPublicKey = (key: crypto.KeyObject) =>
   crypto.createPublicKey(key).export({ format: "der", type: "spki" }).subarray(SPKI_ED25519.length).toString("base64");
 
 export function createOperatorRecord(passcode: string): OperatorRecord {
@@ -70,21 +72,40 @@ export const approvalMessage = (a: Pick<PendingApproval, "id" | "agentId" | "ser
 
 export const resetMessage = (clearedAt: string) => `haltwing-reset-v1\n${clearedAt}`;
 
+export function verifySignature(publicKey: string, message: string, signature: string): boolean {
+  try {
+    const key = crypto.createPublicKey({ key: Buffer.concat([SPKI_ED25519, Buffer.from(publicKey, "base64")]), format: "der", type: "spki" });
+    return crypto.verify(null, Buffer.from(message, "utf8"), key, Buffer.from(signature, "base64"));
+  } catch {
+    return false;
+  }
+}
+
 export class OperatorGate {
   private pinned?: OperatorRecord;
   public readonly file: string;
+  private readonly touchId: boolean;
+  private readonly byProxy: (message: string, clearance: Partial<Clearance>) => boolean;
 
-  constructor(file: string) {
+  /** With `touchId`, a person can also reset without a passcode. Then `byProxy` tells which clearances to believe. */
+  constructor(
+    file: string,
+    touchId = false,
+    byProxy: (message: string, clearance: Partial<Clearance>) => boolean = () => false,
+  ) {
     this.file = file;
-    this.record();
+    this.touchId = touchId;
+    this.byProxy = byProxy;
+    this.pinned = this.onDisk() ?? undefined;
   }
 
   /**
    * Kept for the life of the process once read, so swapping the file can't replace the operator
-   * of a running proxy. Until one exists it is looked up each time.
+   * of a running proxy. Until one exists it is looked up each time, but not where Touch ID is on. Nobody
+   * needs a passcode there, so one that turns up may be made by an agent, to approve with. It counts after a restart.
    */
   public record(): OperatorRecord | null {
-    this.pinned ??= this.onDisk() ?? undefined;
+    if (!this.pinned && !this.touchId) this.pinned = this.onDisk() ?? undefined;
     return this.pinned ?? null;
   }
 
@@ -118,24 +139,16 @@ export class OperatorGate {
 
   public verify(message: string, signature: unknown): boolean {
     const record = this.record();
-    if (!record || typeof signature !== "string") return false;
-    try {
-      const key = crypto.createPublicKey({
-        key: Buffer.concat([SPKI_ED25519, Buffer.from(record.publicKey, "base64")]),
-        format: "der",
-        type: "spki",
-      });
-      return crypto.verify(null, Buffer.from(message, "utf8"), key, Buffer.from(signature, "base64"));
-    } catch {
-      return false;
-    }
+    return record !== null && typeof signature === "string" && verifySignature(record.publicKey, message, signature);
   }
 
-  /** Whether `clearance` was signed by the operator and is newer than a kill noticed at `killedAt`. */
+  /** Whether `clearance` was signed by the operator, or by a proxy that asked for a finger, and is newer than a kill noticed at `killedAt`. */
   public clears(clearance: Partial<Clearance> | null, killedAt: number): boolean {
     if (typeof clearance?.clearedAt !== "string") return false;
     const at = Date.parse(clearance.clearedAt);
     // A kill dated in the future means the clock was set back since. Without this it could never be lifted.
-    return at + CLEARANCE_GRACE_MS >= Math.min(killedAt, Date.now()) && this.verify(resetMessage(clearance.clearedAt), clearance.signature);
+    if (!(at + CLEARANCE_GRACE_MS >= Math.min(killedAt, Date.now()))) return false;
+    const message = resetMessage(clearance.clearedAt);
+    return clearance.proxyKey === undefined ? this.verify(message, clearance.signature) : this.touchId && this.byProxy(message, clearance);
   }
 }

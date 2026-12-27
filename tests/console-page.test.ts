@@ -10,6 +10,7 @@ import { startAirlockServer, type AirlockServerHandle } from "../src/proxy/airlo
 import { createOperatorRecord, saveOperatorRecord } from "../src/shields/operator.js";
 import { userKillFile } from "../src/shields/running.js";
 import type { HaltwingConfig } from "../src/types.js";
+import { fakeTouchId, says } from "./fake-touch-id.js";
 import { call, setup, stdio, until } from "./helpers.js";
 
 const PASSCODE = "correct horse battery";
@@ -72,8 +73,15 @@ class Element {
 
 const CARD = 200;
 
-async function open(t: TestContext, ui: AirlockServerHandle, { lessMotion = false } = {}) {
+type Storage = { getItem(key: string): string | null; setItem(key: string, value: string): void };
+const storage = (saved?: string): Storage => {
+  const all = new Map(saved === undefined ? [] : [["haltwing:stay", saved]]);
+  return { getItem: (key) => all.get(key) ?? null, setItem: (key, value) => void all.set(key, value) };
+};
+
+async function open(t: TestContext, ui: AirlockServerHandle, { lessMotion = false, localStorage = storage() } = {}) {
   let clock = 10_000;
+  let later = 0;
   const root = new Element("body");
   const ids = new Map<string, Element>();
   const add = (id: string, parent = root, place?: () => Box) => {
@@ -82,7 +90,7 @@ async function open(t: TestContext, ui: AirlockServerHandle, { lessMotion = fals
     parent.append(el);
     return el;
   };
-  for (const id of ["status-pill", "note", "spend-hr", "spend-day", "cnt-allow", "cnt-block", "audit", "lock", "passcode", "icon", "kill-title", "kill-left", "waiting", "lockbox", "lock-title", "lock-text", "lock-command", "lock-error", "bar-hr", "bar-day", "cnt-error", "log-about", "arrow", "team", "trail"]) add(id);
+  for (const id of ["status-pill", "note", "spend-hr", "spend-day", "cnt-allow", "cnt-block", "audit", "lock", "passcode", "icon", "kill-title", "kill-left", "waiting", "lockbox", "lock-title", "lock-text", "lock-command", "lock-error", "stay-row", "stay", "bar-hr", "bar-day", "cnt-error", "log-about", "arrow", "team", "trail"]) add(id);
   const at = (left: number, top: number) => () => ({ left, top, width: 90 });
   add("relock", root, at(700, 0));
   add("kill-btn", root, at(900, 0)).text = "Stop all agents";
@@ -133,7 +141,8 @@ async function open(t: TestContext, ui: AirlockServerHandle, { lessMotion = fals
     fetch: (url: string, init?: RequestInit) => fetch(ui.url + url, init),
     performance: { now: () => clock },
     setTimeout: (run: () => void, ms: number) => timers.push({ run, ms }), clearTimeout: () => {},
-    crypto, TextEncoder, AbortSignal, atob, btoa,
+    crypto, TextEncoder, AbortSignal, atob, btoa, localStorage,
+    Date: class extends Date { static now() { return Date.now() + later; } },
     addEventListener: listen, innerHeight: 900, matchMedia: () => ({ matches: lessMotion }),
   }) as vm.Context & { refresh(): Promise<void>; unlock(e: unknown): Promise<void> };
   vm.runInContext(/<script>([\s\S]*)<\/script>/.exec(html)![1], context);
@@ -153,6 +162,9 @@ async function open(t: TestContext, ui: AirlockServerHandle, { lessMotion = fals
     el: (id: string) => ids.get(id)!,
     tab: () => ({ title: document.title, icon: decodeURIComponent(ids.get("icon")!.href) }),
     offers: (label: string) => find(label) !== undefined,
+    choose: (minutes: string) => (ids.get("stay") as unknown as { onchange(e: object): void }).onchange({ target: { value: minutes } }),
+    /** The clock goes on, also while the computer sleeps. Then the page looks again. */
+    minutesPass: async (minutes: number) => { later += minutes * 60_000; await refresh(); },
     /** What the page put off for this long, as if that time went by. */
     timePasses: (ms: number) => timers.filter((x) => x.ms === ms).at(-1)!.run(),
     cardClass: () => pending.children.find((c): c is Element => c !== ids.get("no-pending"))!.className,
@@ -177,9 +189,9 @@ async function open(t: TestContext, ui: AirlockServerHandle, { lessMotion = fals
   };
 }
 
-async function start(t: TestContext, overrides: Partial<HaltwingConfig> = {}) {
+async function start(t: TestContext, overrides: Partial<HaltwingConfig> = {}, withPasscode = true) {
   const { config } = setup(t, { approvalTimeoutMs: DEFAULT_CONFIG.approvalTimeoutMs, ...overrides });
-  saveOperatorRecord(config.operatorFile, RECORD);
+  if (withPasscode) saveOperatorRecord(config.operatorFile, RECORD);
   const s = stdio(config);
   const { airlock, circuit, audit, operator } = s.proxy;
   const ui = await startAirlockServer({ port: 0, airlock, circuit, audit, operator });
@@ -417,18 +429,101 @@ test("while locked, a waiting call can be denied but not approved, and the page 
   assert.equal(x.ran(), 1);
 });
 
-test("the page locks itself after 10 minutes without an approval", async (t) => {
+test("the page locks itself after the time that was chosen, without an approval", async (t) => {
   const x = await start(t);
-  const page = await open(t, x.ui);
+  // Undefined is a new browser. The others are not on the list.
+  for (const [saved, minutes, says] of [[undefined, 30, "30 minutes"], ["10", 10, "10 minutes"], ["30", 30, "30 minutes"], ["60", 60, "1 hour"], ["600", 30, "30 minutes"], ["Infinity", 30, "30 minutes"], ["-1", 30, "30 minutes"], ["060", 30, "30 minutes"], ["", 30, "30 minutes"]] as const) {
+    const page = await open(t, x.ui, { localStorage: storage(saved) });
+    assert.match(page.text("lock-text"), new RegExp(`It locks itself after ${says} without an approval`), String(saved));
+    assert.equal(page.el("stay").value, String(minutes));
+    await page.unlock();
+    await page.minutesPass(minutes - 1);
+    assert.equal(page.el("lockbox").shown, false, `${saved}: a minute before`);
+    await page.minutesPass(1);
+    assert.ok(page.el("lockbox").shown, `${saved}: locked`);
+  }
+});
+
+test("an approval starts the time again, and one that comes too late isn't signed", async (t) => {
+  const x = await start(t);
+  const page = await open(t, x.ui, { localStorage: storage("10") });
   await page.unlock();
   await x.hold();
   await page.refresh();
-  assert.ok(page.offers("Approve once"));
-  page.timePasses(10 * 60 * 1000);
+  page.wait(1000);
+  const button = page.button("Approve once");
+  // The computer slept, and the page didn't look since.
+  const slept = page.minutesPass(10);
+  await button.onclick?.();
+  await slept;
+  assert.equal(x.ran(), 0);
   await page.refresh();
-  assert.equal(page.offers("Approve once"), false);
-  assert.ok(page.offers("Unlock to approve"));
   assert.ok(page.el("lockbox").shown);
+
+  const other = await open(t, x.ui, { localStorage: storage("10") });
+  await other.unlock();
+  await other.minutesPass(1);
+  other.wait(1000);
+  await other.press(other.where("Approve once"));
+  await until("the call", () => x.ran() === 1);
+  await other.minutesPass(9);
+  assert.equal(other.el("lockbox").shown, false, "10 minutes after the passcode, 9 after the approval");
+  await other.minutesPass(1);
+  assert.ok(other.el("lockbox").shown);
+});
+
+test("with Every time, one approval or one reset locks the page", async (t) => {
+  const x = await start(t);
+  const page = await open(t, x.ui, { localStorage: storage("0") });
+  assert.match(page.text("lock-text"), /It locks itself after each approval/);
+  await x.hold();
+  await x.hold();
+  await page.unlock();
+  page.wait(1000);
+  // Both at once, so before the page could show that it is locked.
+  const both = [page.button("Approve once"), page.button("Approve once", 1)];
+  await Promise.all(both.map((b) => b.onclick?.()));
+  await until("the first call", () => x.ran() === 1);
+  await page.refresh();
+  assert.ok(page.el("lockbox").shown);
+  assert.equal(x.proxy.airlock.listPending().length, 1, "the other one still needs its own click, and the passcode");
+  await page.press(page.where("Stop all agents"));
+  await page.refresh();
+  await page.unlock();
+  page.wait(1000);
+  await page.press(page.where("Reset kill"));
+  page.wait(1000);
+  await page.press(page.where("Reset now"));
+  assert.equal(x.proxy.circuit.isKillSwitchEngaged(), false);
+  await page.refresh();
+  assert.ok(page.el("lockbox").shown);
+
+  await page.unlock();
+  await page.minutesPass(10);
+  assert.ok(page.el("lockbox").shown, "a passcode that nobody used doesn't stay either");
+});
+
+test("a longer choice needs the passcode again, a shorter one counts at once, and it is remembered", async (t) => {
+  const x = await start(t);
+  const shared = storage("10");
+  const [page, tab] = [await open(t, x.ui, { localStorage: shared }), await open(t, x.ui, { localStorage: shared })];
+  await page.unlock();
+  tab.choose("60");
+  assert.match(tab.text("lock-text"), /1 hour/);
+  await page.minutesPass(10);
+  assert.ok(page.el("lockbox").shown, "still the 10 minutes from before");
+  await page.unlock();
+  await page.minutesPass(20);
+  assert.equal(page.el("lockbox").shown, false);
+  tab.choose("10");
+  await page.refresh();
+  assert.ok(page.el("lockbox").shown);
+
+  const none: Storage = { getItem: () => { throw new Error("blocked"); }, setItem: () => { throw new Error("blocked"); } };
+  const strict = await open(t, x.ui, { localStorage: none });
+  assert.match(strict.text("lock-text"), /30 minutes/);
+  strict.choose("60");
+  assert.match(strict.text("lock-text"), /1 hour/, "for as long as the page is open");
 });
 
 test("a wrong passcode says so until the next try", async (t) => {
@@ -702,4 +797,61 @@ test("with less motion, nothing moves, and everything is said all the same", asy
     }
     assert.equal(moved(), !lessMotion);
   }
+});
+
+// ---- Touch ID
+
+test("with Touch ID on the page says so, doesn't ask for a passcode, and only opens the popup", async (t) => {
+  const app = fakeTouchId(t, `sleep 0.4; if [ $N = 1 ]; then ${says("closed")}; else ${says("approved")}; fi`);
+  const x = await start(t, {}, false);
+  const page = await open(t, x.ui);
+  assert.equal(page.text("lock-title"), "Touch ID is on");
+  assert.deepEqual([page.el("lock").hidden, page.el("lock-command").hidden, page.el("stay-row").hidden], [true, true, true]);
+  await x.hold();
+  await until("the popup", () => app.opened() === 1);
+  await page.refresh();
+  assert.equal(page.offers("Unlock to approve") || page.offers("Approve once"), false);
+  assert.equal(page.enabled("Approve with Touch ID"), false, "a popup asks already");
+  await until("its end", () => x.proxy.airlock.listPending()[0].touchId === undefined);
+  await page.refresh();
+  page.wait(1000);
+  await page.press(page.where("Approve with Touch ID"));
+  assert.equal(x.ran(), 0, "the button itself approves nothing");
+  await until("the finger", () => x.ran() === 1);
+  for (let i = 0; i < 3; i++) {
+    await page.refresh();
+    page.wait(2000);
+  }
+  assert.match(page.text("audit"), /You approved it with Touch ID/);
+
+  await page.press(page.where("Stop all agents"));
+  await page.refresh();
+  page.wait(1000);
+  await page.press(page.where("Reset kill switch"));
+  assert.equal(x.proxy.circuit.isKillSwitchEngaged(), false, "one press, because the popup asks if you are sure");
+  assert.equal(app.opened(), 3);
+});
+
+test("with the lid closed the page says why, and takes the passcode as before", async (t) => {
+  const closed = says("unavailable", { code: -6 });
+  fakeTouchId(t, closed, { check: closed });
+  const x = await start(t);
+  const page = await open(t, x.ui);
+  await until("the check", () => x.proxy.airlock.touchId.problem);
+  await x.hold();
+  await page.refresh();
+  assert.equal(page.text("lock-title"), "Approving needs your passcode now");
+  assert.match(page.text("lock-text"), /lid closed/);
+  assert.equal(page.offers("Approve with Touch ID"), false);
+  await page.unlock();
+  page.wait(1000);
+  await page.press(page.where("Approve once"));
+  await until("the call", () => x.ran() === 1);
+
+  const y = await start(t, {}, false);
+  const other = await open(t, y.ui);
+  await until("the check", () => y.proxy.airlock.touchId.problem);
+  await other.refresh();
+  assert.match(other.text("lock-text"), /set a passcode in your own terminal/);
+  assert.equal(other.el("lock-command").hidden, false);
 });

@@ -6,8 +6,9 @@ import { killByPerson } from "../shields/kill.js";
 import { OperatorGate } from "../shields/operator.js";
 import { heldText, PolicyShield, type PolicyEvaluation } from "../shields/policy.js";
 import { RecentCalls, type RecentCall } from "../shields/recent.js";
-import { userKillFile } from "../shields/running.js";
+import { signedByTrustedProxy, userKillFile } from "../shields/running.js";
 import { SchemaPinShield, type ListPage } from "../shields/schema-pin.js";
+import { TouchId } from "../shields/touch-id.js";
 import { TEAM_LOCK } from "../team/file.js";
 import type { Team } from "../team/rules.js";
 import {
@@ -80,7 +81,8 @@ export class Guard {
     this.closed = team?.server?.closed;
     this.audit = new AuditLogger(config.auditLogPath, config.workspace, config.agentId);
     this.schemaPin = new SchemaPinShield(config.lockfilePath);
-    this.operator = new OperatorGate(config.operatorFile);
+    const touchId = new TouchId(config.touchId, log);
+    this.operator = new OperatorGate(config.operatorFile, touchId.wasOn, signedByTrustedProxy);
     this.circuit = new CircuitBreakerShield(
       config.circuitBreaker, config.killSwitchFile, this.operator, (since) => this.audit.spendSince(since), { alsoWatch: userKillFile() },
     );
@@ -91,6 +93,7 @@ export class Guard {
       telegramBotToken: config.telegramBotToken,
       telegramChatId: config.telegramChatId,
       airlockBaseUrl: `http://127.0.0.1:${config.airlockPort}`,
+      touchId,
       onKill: (reason) => {
         killByPerson(this.circuit, reason);
         this.audit.tryLog("KILLSWITCH_ENGAGED", "BLOCK", { reason });

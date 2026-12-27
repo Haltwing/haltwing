@@ -7,7 +7,8 @@ import { usedUpCap, type CircuitBreakerShield } from "../shields/circuit-breaker
 import { killByPerson, killProblem } from "../shields/kill.js";
 import { scanMcpJsonPayload } from "../shields/scanner.js";
 import { approvalMessage, type OperatorGate } from "../shields/operator.js";
-import { proxiesElsewhere, proxiesWithOtherPasscode, stillOtherPasscode, userKillFile } from "../shields/running.js";
+import { askForReset, BY_PERSON, resetByPerson } from "../shields/person.js";
+import { noteUrl, proxiesElsewhere, proxiesWithOtherPasscode, stillOtherPasscode, userKillFile } from "../shields/running.js";
 import type { AuditEntry, PendingApproval } from "../types.js";
 import { closeServer, isAllowedOrigin, isLocalHost, listenOnFreePort, sendJson, takeOverPort } from "./local-http.js";
 import type { Team } from "../team/rules.js";
@@ -109,6 +110,8 @@ const DASHBOARD_HTML = `<!doctype html>
   .lockbox.urgent { border-color: var(--amber); background: #1d1609; box-shadow: 0 0 0 4px rgb(245 158 11 / 0.14); }
   .lockbox h2 { display: flex; align-items: center; gap: 10px; }
   .lockbox h2 svg { flex: none; width: 20px; height: 20px; color: var(--amber); }
+  .lockbox.fine { border-color: transparent; }
+  .lockbox.fine h2 svg { color: var(--green); }
   .lockbox p { margin-top: 8px; }
   .lockbox code { display: block; margin-top: 16px; border-radius: 10px; background: var(--bg); padding: 10px 14px; user-select: all; }
   .lock { display: flex; gap: 8px; margin-top: 16px; }
@@ -118,6 +121,8 @@ const DASHBOARD_HTML = `<!doctype html>
   }
   .lock input::placeholder { color: var(--dim); }
   .lock.wrong input { border-color: var(--red); }
+  .stay { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-top: 12px; }
+  .stay select { min-height: 32px; border: 1px solid var(--line-strong); border-radius: 10px; background: var(--bg); color: var(--text); padding: 0 8px; font: inherit; }
   .lockbox .error { color: var(--red); font-weight: 600; margin-top: 10px; }
 
   .spend { margin-top: 20px; }
@@ -328,6 +333,14 @@ const DASHBOARD_HTML = `<!doctype html>
           <button class="btn btn-main">Unlock</button>
         </form>
         <p id="lock-error" class="error small" role="alert" hidden></p>
+        <label id="stay-row" class="stay small muted" hidden>Ask for the passcode
+          <select id="stay">
+            <option value="0">Every time</option>
+            <option value="10">After 10 minutes</option>
+            <option value="30">After 30 minutes (suggested)</option>
+            <option value="60">After 1 hour</option>
+          </select>
+        </label>
       </section>
       <section class="panel totals" aria-labelledby="spend">
         <h2 id="spend">Spend</h2>
@@ -364,10 +377,17 @@ let operator = null;
 let signKey = null;
 let signKeyFor = '';
 let passcodeChanged = false;
+/** Whether Touch ID is on, and why it can't be used right now. */
+let touch = { on: false, problem: '' };
+let resetting = false;
 let silent = [];
 let everyoneStopped = false;
 let notStopped = '';
-let relockTimer;
+/** When the passcode was typed or last used, and how long the choice allowed then. */
+let usedAt = 0;
+let granted = 0;
+/** The choice, if this browser doesn't save it. */
+let unsavedStay = null;
 let stats = null;
 let online = true;
 let confirming = false;
@@ -510,7 +530,8 @@ async function unlock(event) {
     }
     signKey = key;
     signKeyFor = operator.publicKey;
-    keepUnlocked();
+    usedAt = Date.now();
+    granted = chosenStay();
   } catch (err) {
     // Stays until the next try, right under the box it is about.
     lockError = err.name === 'NotSupportedError' ? 'This browser is too old to sign approvals. Update it.' : err.message;
@@ -522,18 +543,45 @@ async function unlock(event) {
 
 function lock() {
   signKey = null;
-  clearTimeout(relockTimer);
   refresh();
 }
 
-function keepUnlocked() {
-  clearTimeout(relockTimer);
-  relockTimer = setTimeout(lock, 10 * 60 * 1000);
+/** Minutes, or 0 for every time. Anything that isn't one of the choices counts as 30, so an hour is the most. */
+function chosenStay() {
+  let saved = unsavedStay;
+  try { saved = saved || localStorage.getItem('haltwing:stay'); } catch { /* This browser keeps nothing. */ }
+  return ['0', '10', '30', '60'].includes(saved) ? Number(saved) : 30;
+}
+
+function chooseStay(minutes) {
+  unsavedStay = null;
+  try { localStorage.setItem('haltwing:stay', minutes); } catch { unsavedStay = minutes; }
+  change(renderLock);
+}
+
+/** A longer choice only counts from the next passcode on. A shorter one, made in another tab, counts at once. */
+const stay = () => Math.min(granted, chosenStay());
+
+/**
+ * Compares clock times, because a timer stands still while the computer sleeps. "Every time" still leaves
+ * 10 minutes to use the passcode that was just typed.
+ */
+const isOver = () => Boolean(signKey) && Date.now() - usedAt >= (stay() || 10) * 60000;
+
+/** Whether something can be signed now. */
+function unlocked() {
+  if (isOver()) {
+    lock();
+    tell('This page locked itself. Enter your passcode again.');
+  }
+  return Boolean(signKey);
 }
 
 async function sign(message) {
-  keepUnlocked();
-  const signature = await crypto.subtle.sign('Ed25519', signKey, utf8(message));
+  const key = signKey;
+  usedAt = Date.now();
+  if (stay() === 0) lock();
+  const signature = await crypto.subtle.sign('Ed25519', key, utf8(message));
   return btoa(String.fromCharCode(...new Uint8Array(signature)));
 }
 
@@ -567,7 +615,7 @@ async function decide(card, decision) {
   change(() => renderCard(card));
   try {
     if (decision === 'approved') {
-      if (!signKey) return;
+      if (!unlocked()) return;
       body.signature = await sign('haltwing-approve-v1\\n' + JSON.stringify([a.id, a.agentId, a.serverId, a.toolName, a.redactedArgs]));
     }
     const settled = await post('/api/approvals/' + encodeURIComponent(a.id) + '/decide', body, 'Nothing was decided.');
@@ -576,6 +624,20 @@ async function decide(card, decision) {
     card.busy = false;
     change(() => renderCard(card));
   }
+  refresh();
+}
+
+/** Whether a finger can approve calls, and nobody unlocked this page instead. */
+const takesFinger = () => touch.on && !touch.problem && !signKey;
+
+/** Only opens the popup of macOS. The finger decides, not this page. */
+async function askFinger(card) {
+  if (card.busy || card.doneAt) return;
+  card.busy = true;
+  change(() => renderCard(card));
+  await post('/api/approvals/' + encodeURIComponent(card.approval.id) + '/touch-id', {}, 'No popup was opened.');
+  card.busy = false;
+  change(() => renderCard(card));
   refresh();
 }
 
@@ -612,7 +674,17 @@ function askReset(open) {
 }
 
 async function reset() {
-  if (!signKey) return;
+  if (isOver()) return void unlocked();
+  if (!signKey) {
+    if (!touch.on || resetting) return;
+    resetting = true;
+    change(renderKill);
+    const answer = await post('/api/killswitch/reset', { touchId: true }, 'The kill switch is still on.');
+    if (answer && answer.next) tell(answer.next, 60000);
+    resetting = false;
+    change(renderKill);
+    return refresh();
+  }
   const clearedAt = new Date().toISOString();
   const answer = await post('/api/killswitch/reset', { clearedAt, signature: await sign('haltwing-reset-v1\\n' + clearedAt) }, 'The kill switch is still on.');
   if (answer && answer.next) tell(answer.next, 60000);
@@ -677,6 +749,8 @@ function addCard(a) {
   // Not the same button with another name, so that a click meant for this one can't approve anything.
   card.unlock = el('button', 'btn btn-main wide', 'Unlock to approve');
   card.unlock.onclick = () => $('passcode').focus();
+  card.finger = el('button', 'btn btn-approve wide', 'Approve with Touch ID');
+  card.finger.onclick = () => askFinger(card);
   card.more = el('button', 'btn whole-btn', 'Show whole call');
   card.more.hidden = !/ Fingerprint: [0-9a-f]{16}$/.test(a.redactedArgs);
   card.more.onclick = () => showWhole(card);
@@ -709,7 +783,7 @@ function addCard(a) {
       el('div', 'call-head', '', ...(help ? [who] : []), el('span', 'sev sev-' + severity, severity.charAt(0).toUpperCase() + severity.slice(1))),
       el('p', 'small muted', a.ruleDescription + '. Server: ' + a.serverId + '. Call: ' + a.id),
       card.text, card.more),
-    el('div', 'act', '', el('div', 'buttons', '', card.unlock, card.approve, card.deny, card.kill), card.hint),
+    el('div', 'act', '', el('div', 'buttons', '', card.unlock, card.finger, card.approve, card.deny, card.kill), card.hint),
     el('div', 'drain', '', drain), card.gate, card.panel);
   cards.set(a.id, card);
   // Always at the end, whatever its date, because the ones above may be under someone's pointer.
@@ -742,6 +816,8 @@ function renderCard(card) {
   const killed = Boolean(stats && stats.killed);
   const hangs = silent.includes(card.approval.serverId);
   const left = timeLeft(card.approval);
+  const finger = takesFinger();
+  const asking = finger && card.touch === 'asking';
   put(card.node, 'className', cardClass(card));
   for (const [decision, button] of [['approved', card.approve], ['denied', card.deny], ['killed', card.kill]]) button.classList.toggle('picked', card.picked === decision);
   put(card.time, 'textContent', left);
@@ -751,10 +827,15 @@ function renderCard(card) {
   put(card.hint, 'textContent',
     hangs ? "Its proxy isn't answering."
     : killed ? 'The kill switch is on. Reset it if you want to approve this call.'
-    : !operator ? 'Set a passcode first if you want to approve this call.'
+    : asking ? 'A popup on this Mac asks for your finger now.'
+    : finger && card.touch === 'enough' ? 'There were enough popups in the last minute, so this call waits here.'
+    : touch.problem && !signKey ? touch.problem
+    : !operator && !touch.on ? 'Set a passcode first if you want to approve this call.'
     : "If nobody answers, it's refused automatically.");
-  put(card.unlock, 'hidden', Boolean(signKey) || killed || !operator);
-  put(card.approve, 'hidden', !card.unlock.hidden);
+  put(card.unlock, 'hidden', Boolean(signKey) || killed || !operator || finger);
+  put(card.finger, 'hidden', !finger);
+  put(card.finger, 'disabled', over || asking || !stats || killed);
+  put(card.approve, 'hidden', !card.unlock.hidden || finger);
   put(card.approve, 'disabled', over || !signKey || !stats || killed);
   put(card.unlock, 'disabled', over);
   put(card.deny, 'disabled', over);
@@ -767,9 +848,11 @@ function renderCard(card) {
 function renderCards(pending, history) {
   const waiting = new Set(pending.map(a => a.id));
   for (const a of pending) {
+    if (!cards.has(a.id)) addCard(a);
     const card = cards.get(a.id);
-    if (!card) addCard(a);
-    else if (card.doneAt && !card.settled) {
+    card.touch = a.touchId;
+    if (!card.doneAt) continue;
+    if (!card.settled) {
       // Its proxy was just slow to answer.
       card.doneAt = 0;
       card.kind = '';
@@ -927,7 +1010,7 @@ function land(leaving) {
     // The next card moves up at once, but a strip stays in between, so that none of its buttons gets under the pointer.
     if (next && pointerOnCards) card.node.replaceWith(el('div', 'left', 'Moved to the audit trail'));
     else card.node.remove();
-    for (const button of [card.unlock, card.approve, card.deny, card.kill, card.more]) movedAt.delete(button);
+    for (const button of [card.unlock, card.finger, card.approve, card.deny, card.kill, card.more]) movedAt.delete(button);
   }
   later.push(() => {
     fitStrips();
@@ -1031,16 +1114,23 @@ function renderNote() {
 function renderLock() {
   const killed = Boolean(stats && stats.killed);
   put($('lockbox'), 'hidden', Boolean(signKey) || !stats);
-  put($('lockbox'), 'className', 'panel lockbox' + (waiting.length || killed ? ' urgent' : ''));
-  put($('lock'), 'hidden', !operator);
+  const finger = takesFinger();
+  put($('lockbox'), 'className', 'panel lockbox' + (finger ? ' fine' : waiting.length || killed ? ' urgent' : ''));
+  put($('lock'), 'hidden', !operator || finger);
   put($('lock'), 'className', 'lock' + (lockError ? ' wrong' : ''));
-  put($('lock-command'), 'hidden', Boolean(operator));
+  put($('lock-command'), 'hidden', Boolean(operator) || finger);
+  const minutes = chosenStay();
+  put($('stay-row'), 'hidden', $('lock').hidden);
+  put($('stay'), 'value', String(minutes));
   const [title, text] =
-    !operator ? ['Set a passcode to approve calls', 'It proves an approval came from you and not from an agent. Until you have one, calls can only be denied. Run this in your own terminal:']
+    finger ? ['Touch ID is on', 'When a call is held, a popup on this Mac shows it and asks for your finger. You can also answer here.']
+    : touch.on && !operator ? ['Approving needs a passcode now', touch.problem + ' You can still deny calls here. To approve without Touch ID, set a passcode in your own terminal and restart your AI apps:']
+    : touch.on && !passcodeChanged ? ['Approving needs your passcode now', touch.problem]
+    : !operator ? ['Set a passcode to approve calls', 'It proves an approval came from you and not from an agent. Until you have one, calls can only be denied. Run this in your own terminal:']
     : passcodeChanged ? ['The passcode was changed', 'This proxy still expects the old one. Quit and reopen your AI apps.']
     : killed ? ['Locked', 'Enter your passcode to reset the kill switch.']
     : waiting.length ? ["Locked, so you can't approve yet", 'Enter your passcode first. You can deny or kill without it.']
-    : ['Locked', 'Unlock now, so you can approve as soon as a call comes in. You can deny calls and stop agents without it. It locks itself after 10 minutes without an approval.'];
+    : ['Locked', 'Unlock now, so you can approve as soon as a call comes in. You can deny calls and stop agents without it. It locks itself ' + (minutes ? 'after ' + (minutes === 60 ? '1 hour' : minutes + ' minutes') + ' without an approval.' : 'after each approval.')];
   put($('lock-title'), 'textContent', title);
   put($('lock-text'), 'textContent', text);
   put($('lock-error'), 'textContent', lockError);
@@ -1058,6 +1148,7 @@ function whyKilled(reason) {
 function renderKill() {
   const killed = Boolean(stats && stats.killed);
   if (!killed || !signKey) confirming = false;
+  const canReset = Boolean(signKey) || touch.on;
   put($('status-pill'), 'textContent', !online ? 'Not connected' : killed ? 'Stopped' : 'Armed');
   put($('status-pill'), 'className', 'pill' + (!online ? ' pill-lost' : killed ? ' pill-killed' : ''));
   // A cap that tripped here may have stopped only this one, and then the button still has something to do.
@@ -1070,9 +1161,9 @@ function renderKill() {
   put($('kill-left'), 'hidden', !notStopped);
   put($('reset-ask'), 'hidden', confirming);
   put($('reset-confirm'), 'hidden', !confirming);
-  put($('reset-btn'), 'disabled', !signKey);
-  put($('reset-btn'), 'textContent', signKey ? 'Reset kill switch' : 'Unlock below to reset');
-  put($('reset-how'), 'hidden', Boolean(signKey));
+  put($('reset-btn'), 'disabled', !canReset || resetting);
+  put($('reset-btn'), 'textContent', resetting ? 'Answer the popup' : canReset ? 'Reset kill switch' : 'Unlock below to reset');
+  put($('reset-how'), 'hidden', canReset);
 }
 
 const WINGS = '<path id="w" d="M0 2 10 10 13.5 21 2 13zM2 17 12.5 24 14 28H6z"/><use href="#w" transform="matrix(-1 0 0 1 32 0)"/>';
@@ -1113,7 +1204,7 @@ function renderSpend(id, usd, max) {
 /** "You", or "@ana in Slack". */
 function person(by) {
   const chat = /^(slack|telegram):(.+)$/.exec(by);
-  if (by === 'operator:dashboard' || by === 'operator:web') return 'You';
+  if (['operator:dashboard', 'operator:web', 'operator:touch-id'].includes(by)) return 'You';
   return chat ? chat[2] + ' in ' + (chat[1] === 'slack' ? 'Slack' : 'Telegram') : String(by || 'Someone');
 }
 
@@ -1139,7 +1230,7 @@ function meaning(e) {
       return d.decision === 'timed_out' ? 'Blocked, nobody answered'
         : d.decidedBy === 'system:client-gone' ? 'Blocked, the app stopped waiting'
         : d.decidedBy === 'system:proxy-stopped' ? 'Blocked, Haltwing was closed'
-        : d.decision === 'approved' ? person(d.decidedBy) + ' approved it'
+        : d.decision === 'approved' ? person(d.decidedBy) + ' approved it' + (d.decidedBy === 'operator:touch-id' ? ' with Touch ID' : '')
         : d.decision === 'denied' ? person(d.decidedBy) + ' denied it'
         : d.decision === 'killed' ? person(d.decidedBy) + ' killed the agent' : 'Decided';
     case 'CIRCUIT_TRIPPED': return 'Blocked' + why;
@@ -1205,14 +1296,12 @@ function render(data) {
   stats = data.stats;
   operator = data.operator;
   passcodeChanged = Boolean(data.passcodeChanged);
+  touch = { on: Boolean(data.touchId?.on), problem: data.touchId?.problem || '' };
   silent = data.silent || [];
   everyoneStopped = Boolean(data.everyoneStopped);
   notStopped = data.notStopped || '';
   // Unlocked for a passcode that this proxy doesn't take.
-  if (signKey && operator?.publicKey !== signKeyFor) {
-    signKey = null;
-    clearTimeout(relockTimer);
-  }
+  if (signKey && operator?.publicKey !== signKeyFor) signKey = null;
   waiting = data.pending;
   latestAudit = data.audit;
   put($('relock'), 'hidden', !signKey);
@@ -1241,6 +1330,7 @@ function renderTeam(team) {
 }
 
 async function refresh() {
+  if (isOver()) signKey = null;
   const mine = ++asked;
   let data = null;
   try {
@@ -1288,8 +1378,10 @@ function keepPolling() {
 
 $('lock').onsubmit = unlock;
 $('relock').onclick = lock;
+$('stay').onchange = (event) => chooseStay(event.target.value);
 $('kill-btn').onclick = engage;
-$('reset-btn').onclick = () => askReset(true);
+// The popup asks if you are sure, so this doesn't.
+$('reset-btn').onclick = () => signKey ? askReset(true) : reset();
 $('reset-no').onclick = () => askReset(false);
 $('reset-yes').onclick = reset;
 $('pending').onpointerenter = () => { pointerOnCards = true; };
@@ -1357,6 +1449,7 @@ const KILLED_MESSAGE = "The kill switch is on. Reset it before approving this ca
 const NO_PASSCODE = "Set an operator passcode first. Run: haltwing passcode";
 const BAD_SIGNATURE = "This needs the operator's signature. Unlock the console with your passcode.";
 const OTHER_PASSCODE = "The passcode was changed, but the proxy that holds this still expects the old one. Quit and reopen your AI apps.";
+const NO_TOUCH_ID = "Touch ID isn't on here. To turn it on, run: npx haltwing setup";
 const NOT_FOUND = "Approval not found or already resolved";
 const NO_ANSWER = "The proxy that may hold this call isn't answering, so nothing was approved. Try again when it does.";
 
@@ -1365,6 +1458,12 @@ function refuseIfLate(req: http.IncomingMessage): void {
   const deadline = req.headers[DEADLINE_HEADER];
   if (deadline !== undefined && !(Date.now() < Number(deadline))) throw new HttpError(409, NO_ANSWER);
 }
+
+/** Whatever a person didn't agree to is refused, with the reason in words. */
+const orRefuse = <T>(asked: Promise<T>): Promise<T> =>
+  asked.catch((err: unknown) => {
+    throw new HttpError(409, err instanceof Error ? err.message : String(err));
+  });
 
 /** The console has to stay up when the log can't be read, because that is when someone needs it. */
 function orElse<T>(fallback: T, read: () => T): T {
@@ -1431,6 +1530,7 @@ export async function startAirlockServer(options: {
   team?: Team | null;
 }): Promise<AirlockServerHandle> {
   const { port, airlock, circuit, audit, operator, peers, slackSigningSecret } = options;
+  const { touchId } = airlock;
 
   const requireOperator = (accepted: () => boolean) => {
     if (!operator.record()) throw new HttpError(403, NO_PASSCODE);
@@ -1448,6 +1548,11 @@ export async function startAirlockServer(options: {
       spendHourUsd: Math.max(stats.spendHourUsd, orElse(0, () => audit.spendSince(now - 60 * 60 * 1000))),
       spendDayUsd: Math.max(stats.spendDayUsd, orElse(0, () => audit.spendSince(now - 24 * 60 * 60 * 1000))),
     };
+  };
+
+  const afterReset = () => {
+    const cap = orElse(null, () => usedUpCap(circuit.limits, audit));
+    return cap ? `The kill switch is off, but ${cap}` : "";
   };
 
   const handle = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
@@ -1482,6 +1587,7 @@ export async function startAirlockServer(options: {
       let pending = airlock.listPending();
       let history = airlock.listHistory(20);
       const silentServers: string[] = [];
+      if (!fromPeer) touchId.check();
       const own = options.team;
       const team: TeamShown[] = own ? [{ project: own.project, rules: own.rules.count, broken: own.problem !== undefined }] : [];
       if (!fromPeer && peers) {
@@ -1503,6 +1609,7 @@ export async function startAirlockServer(options: {
       sendJson(res, 200, {
         stats, pending, history, audit: recent, operator: operator.record(),
         passcodeChanged: operator.wasReplaced(), silent: silentServers,
+        touchId: { on: touchId.on, problem: touchId.on ? touchId.problem : null },
         everyoneStopped: fs.existsSync(userKillFile()), notStopped: killProblem(),
         team: [...new Map(team.map(({ project, rules, broken }) => [JSON.stringify([project, rules, broken]), { project, rules, broken }])).values()].slice(0, 20),
       });
@@ -1528,7 +1635,8 @@ export async function startAirlockServer(options: {
         res.end(JSON.stringify({ error: "decision must be approved | denied | killed" }));
         return;
       }
-      const decidedBy = typeof body.decidedBy === "string" ? body.decidedBy : "operator:dashboard";
+      // Only a finger is written down as one.
+      const decidedBy = typeof body.decidedBy === "string" && !/touch-id/i.test(body.decidedBy) ? body.decidedBy : "operator:dashboard";
       const held = airlock.listPending().find((a) => a.id === id);
       if (!held && !fromPeer) {
         const replies = (await peers?.decide(url.pathname, { method: "POST", body: JSON.stringify(body) })) ?? [];
@@ -1553,6 +1661,26 @@ export async function startAirlockServer(options: {
       return;
     }
 
+    // Only opens the popup. What it answers settles the call, and shows up in the state.
+    const askMatch = url.pathname.match(/^\/api\/approvals\/([^/]+)\/touch-id$/);
+    if (req.method === "POST" && askMatch) {
+      await readJsonBody(req);
+      if (!touchId.on) throw new HttpError(403, NO_TOUCH_ID);
+      const id = decodeId(askMatch[1]);
+      if (circuit.isKillSwitchEngaged()) throw new HttpError(409, KILLED_MESSAGE);
+      if (airlock.askTouchId(id)) return sendJson(res, 202, { id });
+      const replies = fromPeer ? [] : ((await peers?.ask(url.pathname, { method: "POST", body: "{}" }, 2500)) ?? []);
+      const owner = replies.find((r) => r.status !== 404 && r.status !== NO_REPLY);
+      return sendJson(res, owner?.status ?? 404, owner?.body ?? { error: NOT_FOUND });
+    }
+
+    // For another proxy, or `haltwing reset`. It resets nothing here: the answer is what the others believe.
+    if (req.method === "POST" && url.pathname === "/api/touch-id/reset") {
+      await readJsonBody(req);
+      if (!touchId.on) throw new HttpError(403, NO_TOUCH_ID);
+      return sendJson(res, 200, await orRefuse(askForReset(touchId)));
+    }
+
     if (req.method === "POST" && url.pathname === "/api/killswitch/engage") {
       const body = await readJsonBody(req);
       const reason = typeof body.reason === "string" ? body.reason : "Engaged via API";
@@ -1564,7 +1692,16 @@ export async function startAirlockServer(options: {
     }
 
     if (req.method === "POST" && url.pathname === "/api/killswitch/reset") {
-      const { clearedAt, signature } = (await readJsonBody(req)) as { clearedAt?: string; signature?: string };
+      const body = (await readJsonBody(req)) as { clearedAt?: string; signature?: string; touchId?: boolean };
+      if (body.touchId === true) {
+        if (!touchId.on) throw new HttpError(403, NO_TOUCH_ID);
+        if (!circuit.isKillSwitchEngaged()) throw new HttpError(409, "The kill switch isn't on.");
+        const clearance = await orRefuse(resetByPerson(touchId));
+        if (!circuit.resetKillSwitch(clearance)) throw new HttpError(409, "Something was stopped again meanwhile, so the kill switch is still on. Try again.");
+        audit.tryLog("KILLSWITCH_RESET", "ALLOW", { clearedAt: clearance.clearedAt, by: BY_PERSON });
+        return sendJson(res, 200, { ok: true, stats: currentStats(), next: afterReset() });
+      }
+      const { clearedAt, signature } = body;
       // Dated ahead, it would also clear kills that haven't happened yet.
       const dated = typeof clearedAt === "string" && Date.parse(clearedAt) < Date.now() + 5000;
       // Only a kill of the whole user reached these.
@@ -1573,12 +1710,11 @@ export async function startAirlockServer(options: {
       if (others.length > 0) throw new HttpError(409, stillOtherPasscode(others));
       requireOperator(() => dated && circuit.resetKillSwitch({ clearedAt, signature }));
       audit.tryLog("KILLSWITCH_RESET", "ALLOW", { clearedAt });
-      const cap = orElse(null, () => usedUpCap(circuit.limits, audit));
       const next = [
-        ...(cap ? [`The kill switch is off, but ${cap}`] : []),
+        afterReset(),
         ...(elsewhere.length > 0 ? [`Still stopped, because of another passcode: ${elsewhere.map((r) => r.serverId).join(", ")}. Reset them in their own console.`] : []),
       ];
-      return sendJson(res, 200, { ok: true, stats: currentStats(), next: next.join(" ") });
+      return sendJson(res, 200, { ok: true, stats: currentStats(), next: next.filter(Boolean).join(" ") });
     }
 
     if (req.method === "POST" && url.pathname === "/api/scan") {
@@ -1672,6 +1808,7 @@ export async function startAirlockServer(options: {
   const airlockUrl = `http://127.0.0.1:${await listenOnFreePort(server, port)}`;
   airlock.setBaseUrl(airlockUrl);
   peers?.join(airlockUrl, options.serverId ?? "");
+  noteUrl(airlockUrl);
   const stopTakeOver = port !== 0 && !airlockUrl.endsWith(`:${port}`) ? takeOverPort(onRequest, port) : async () => {};
   return {
     server,

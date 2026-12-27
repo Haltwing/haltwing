@@ -9,11 +9,14 @@ import { startMcpHttpProxy } from "./proxy/mcp-http.js";
 import { McpStdioProxy } from "./proxy/mcp-stdio.js";
 import { clearKillFile, killFilesNamedIn, readKillFile, usedUpCap } from "./shields/circuit-breaker.js";
 import { killEverywhere } from "./shields/kill.js";
-import { createOperatorRecord, haltwingHome, OperatorGate, resetMessage, saveOperatorRecord, unlockOperator } from "./shields/operator.js";
+import { BY_PERSON, resetByPerson } from "./shields/person.js";
+import { createOperatorRecord, haltwingHome, OperatorGate, resetMessage, saveOperatorRecord, unlockOperator, type Clearance } from "./shields/operator.js";
 import { proxiesWithOtherPasscode, registeredProxies, registerRunning, stillOtherPasscode, setupKillFile, userKillFile } from "./shields/running.js";
 import { atLeast, githubAnnotation, redactReport, SEVERITIES } from "./shields/scan-output.js";
 import { discoverLocalMcpConfigs, discoverRepoMcpConfigs, scanMcpConfigFile, type FindingSeverity, type ScanReport } from "./shields/scanner.js";
 import { SchemaPinShield } from "./shields/schema-pin.js";
+import { TouchId } from "./shields/touch-id.js";
+import { hasTouchId, makeTouchIdApp, removeTouchIdApp, touchIdAppState } from "./shields/touch-id-app.js";
 import { install, installedAt, packageVersion, isLocalAddress, planSetup, readPinHistory, remoteHelp, loadOwnConfig, serversToChange, setupTargets, startProblem, updateFile, writeOwnConfig, type FilePlan, type PlannedServer } from "./setup.js";
 import { checkTeam } from "./team/check.js";
 import { initTeam, pinTeam } from "./team/init.js";
@@ -38,9 +41,11 @@ Usage:
       After an upgrade, run it again to move them to the new version.
       Shows the changes and asks first, and keeps a copy of each file it edits.
       If the project shares Haltwing rules (.haltwing), it says what they add. It starts nothing of the project.
+      On a Mac with Touch ID it also offers to let you approve calls with your finger. --undo takes that out too.
 
   haltwing passcode
-      Set the operator passcode that approving a call and resetting the kill switch need.
+      Set the operator passcode that approving a call and resetting the kill switch need. With Touch ID on you
+      don't need one, except to approve with the lid closed.
 
   haltwing wrap [--name <serverId>] [--agent <id>] [--config <path>] [--no-ui] -- <cmd> [args...]
       Wrap any stdio MCP server with anti-rug-pull pinning, spend/loop circuit breaker,
@@ -80,7 +85,7 @@ Usage:
       Exits with 1 and names them if there are proxies it can't be sure about.
 
   haltwing reset
-      Lift the kill switch, wherever it was engaged. Says why it was on and asks for your passcode.
+      Lift the kill switch, wherever it was engaged. Says why it was on and asks for your finger or your passcode.
 
   haltwing unpin [serverId]
       Clear pinned MCP tool hashes from haltwing.lock.json. Restart the AI app afterwards.
@@ -109,17 +114,29 @@ function sharedConfig(cmd: string): string | undefined {
 }
 
 /** Creates or changes the passcode. Needs a real terminal, so an agent can't set one by accident. */
-async function setPasscode(operatorFile: string): Promise<void> {
+async function setPasscode({ operatorFile, touchId }: HaltwingConfig): Promise<void> {
   if (!isInteractive()) throw new Error("Run `haltwing passcode` yourself, in a terminal. Your agent should not know the passcode.");
   const current = new OperatorGate(operatorFile).record();
   if (current && !unlockOperator(current, await ask("Current passcode: ", { hidden: true }))) throw new Error("That isn't the current passcode.");
   const passcode = await ask("New passcode, at least 12 characters: ", { hidden: true });
   const record = createOperatorRecord(passcode);
   if ((await ask("Again: ", { hidden: true })) !== passcode) throw new Error("Those didn't match. Nothing was changed.");
+  // An agent can open a terminal of its own too. Where a finger is enough to approve, it could make a passcode here and approve with that.
+  const finger = new TouchId(touchId);
+  if (!current && finger.on) {
+    console.log("A popup asks if this is you.");
+    await finger.person("set a first passcode.\n\nWhoever knows it can approve calls. Only go on if you are choosing one right now", "Cancel").catch((err: Error) => {
+      throw new Error(`${err.message} No passcode was set.`);
+    });
+  }
   saveOperatorRecord(operatorFile, record);
   console.log(`Passcode set. Only a public key was stored, in ${operatorFile}`);
   if (current) console.log("Restart your AI apps: proxies that are already running still expect the old one.");
+  else if (finger.on) console.log("Restart your AI apps: proxies that are already running don't take a passcode that wasn't there when they started.");
 }
+
+/** Whether a proxy with these settings lifts the kill switch for a finger. */
+const takesFinger = (config: HaltwingConfig) => config.touchId && touchIdAppState() !== "none";
 
 const counted = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
@@ -165,7 +182,13 @@ async function resetEverything(config: HaltwingConfig): Promise<void> {
     console.log(`The kill switch is not on (${own})`);
     return;
   }
-  const others = running.filter((r) => r.operatorFile !== path.resolve(config.operatorFile));
+  const operator = new OperatorGate(config.operatorFile);
+  const record = operator.record();
+  const touchId = new TouchId(config.touchId);
+  let passcode = "";
+  if (touchId.on && record && isInteractive()) passcode = await ask("Passcode, or Enter to use Touch ID: ", { hidden: true });
+  const byFinger = touchId.on && passcode === "";
+  const others = byFinger ? [] : running.filter((r) => r.operatorFile !== path.resolve(config.operatorFile));
   const skipped = files.filter((file) => file !== own && file !== everyone && others.some((r) => r.killSwitchFile === file));
   const staying = others.filter((r) => files.includes(everyone) || skipped.includes(r.killSwitchFile));
   const clearing = files.filter((file) => !skipped.includes(file));
@@ -178,18 +201,22 @@ async function resetEverything(config: HaltwingConfig): Promise<void> {
     return;
   }
 
-  const operator = new OperatorGate(config.operatorFile);
-  const record = operator.record();
-  if (!record) throw new Error("Set an operator passcode first. Run: haltwing passcode");
-  const oldPasscode = proxiesWithOtherPasscode(operator);
-  if (oldPasscode.length > 0) throw new Error(stillOtherPasscode(oldPasscode));
-  const sign = unlockOperator(record, await ask("Passcode: ", { hidden: true }));
-  if (!sign) throw new Error("Wrong passcode. The kill switch is still on.");
-  const clearedAt = new Date().toISOString();
-  const clearance = { clearedAt, signature: sign(resetMessage(clearedAt)) };
+  let clearance: Clearance;
+  if (byFinger) {
+    console.log("A popup asks for your finger, or for the password of this Mac.");
+    clearance = await resetByPerson(touchId);
+  } else {
+    if (!record) throw new Error("Set an operator passcode first. Run: haltwing passcode");
+    const oldPasscode = proxiesWithOtherPasscode(operator);
+    if (oldPasscode.length > 0) throw new Error(stillOtherPasscode(oldPasscode));
+    const sign = unlockOperator(record, passcode || (await ask("Passcode: ", { hidden: true })));
+    if (!sign) throw new Error("Wrong passcode. The kill switch is still on.");
+    const clearedAt = new Date().toISOString();
+    clearance = { clearedAt, signature: sign(resetMessage(clearedAt)) };
+  }
   for (const file of clearing) clearKillFile(file, clearance);
   const audit = new AuditLogger(config.auditLogPath, config.workspace, "operator");
-  audit.log("KILLSWITCH_RESET", "ALLOW", { clearedAt });
+  audit.log("KILLSWITCH_RESET", "ALLOW", { clearedAt: clearance.clearedAt, ...(byFinger && { by: BY_PERSON }) });
   // A running proxy that doesn't accept this turns it back on within a second.
   if (running.length > 0) await new Promise((r) => setTimeout(r, 1500));
   const back = clearing.filter((file) => fs.existsSync(file));
@@ -222,14 +249,41 @@ function describePlan(plan: FilePlan): void {
 }
 
 /** Lets a person choose their passcode if there is none yet. Returns what went wrong. */
-async function offerPasscode(operatorFile: string): Promise<unknown> {
-  if (new OperatorGate(operatorFile).record()) return undefined;
+async function offerPasscode(config: HaltwingConfig): Promise<unknown> {
+  if (new OperatorGate(config.operatorFile).record()) return undefined;
   if (!isInteractive()) {
     console.log("\nStill to do, by you and not your agent: run `haltwing passcode` in a terminal. Until then held calls can only be denied.");
     return undefined;
   }
   console.log("\nChoose the passcode you will approve calls with. Don't give it to an agent.");
-  return setPasscode(operatorFile).then(() => undefined, (err: unknown) => err);
+  return setPasscode(config).then(() => undefined, (err: unknown) => err);
+}
+
+/** Turns Touch ID on where there is one, if the person wants it. Returns whether it is on. */
+async function offerTouchId(config: HaltwingConfig, yes: boolean): Promise<boolean> {
+  const state = touchIdAppState();
+  if (!config.touchId) {
+    if (state !== "none" || hasTouchId()) console.log('\nTouch ID stays off, because of "touchId": false in your settings.');
+    return false;
+  }
+  // The lid may just be closed now.
+  if (state === "ready" || !hasTouchId()) return state !== "none";
+  if (state === "none" && !yes) {
+    if (!isInteractive()) return false;
+    console.log("\nYou can approve calls with Touch ID. When one is held, a popup shows it and asks for your finger. Then you need no passcode.");
+    if (!/^(y|yes)?$/i.test((await ask("Turn on Touch ID? [Y/n] ")).trim())) return false;
+  }
+  try {
+    makeTouchIdApp();
+  } catch (err) {
+    console.log(`\nTouch ID couldn't be ${state === "none" ? "turned on" : "updated"}: ${err instanceof Error ? err.message.trim() : String(err)}`);
+    return state !== "none";
+  }
+  if (state === "none") {
+    console.log("\nTouch ID is on. When a call is held, a popup shows it and asks for your finger. A call that you don't answer still waits in the dashboard.");
+    if (!new OperatorGate(config.operatorFile).record()) console.log("You need no passcode. To also approve with the lid closed, set one: npx haltwing passcode");
+  }
+  return true;
 }
 
 async function runSetup(args: string[]): Promise<void> {
@@ -245,7 +299,7 @@ async function runSetup(args: string[]): Promise<void> {
     // The servers of the project come with Haltwing in front, so this is all that is left to do.
     if (args.includes("--dry-run")) return console.log("\nDry run: nothing was changed.");
     if (!args.includes("--yes") && !/^(y|yes)?$/i.test((await ask(`\nSet this computer up for ${project.name}? [Y/n] `)).trim())) return console.log("Nothing was changed.");
-    const problem = await offerPasscode(loadConfig(writeOwnConfig()).operatorFile);
+    const problem = await offerPasscode(loadConfig(writeOwnConfig()));
     if (problem) throw problem;
     return console.log(`\nReady for ${project.name}. The servers in your own settings are not covered on Windows yet.`);
   }
@@ -253,6 +307,7 @@ async function runSetup(args: string[]): Promise<void> {
   const undo = args.includes("--undo");
   const targets = setupTargets();
   if (targets.length === 0 && !project) {
+    if (undo && !args.includes("--dry-run") && removeTouchIdApp()) console.log("Touch ID is off again.");
     console.log("No Claude Desktop, Claude Code or Cursor config found.");
     return;
   }
@@ -290,6 +345,9 @@ async function runSetup(args: string[]): Promise<void> {
   if (!undo && fs.existsSync(installedAt().config)) loadConfig(installedAt().config);
   if (args.includes("--dry-run")) {
     console.log(`\nDry run: nothing was changed. ${count} ${count === 1 ? "server" : "servers"}${project ? " of your own" : ""} would be.`);
+    if (!undo && touchIdAppState() === "none" && !(fs.existsSync(installedAt().config) && !loadConfig(installedAt().config).touchId) && hasTouchId()) {
+      console.log("It would also turn on Touch ID, so that you can approve calls with your finger.");
+    }
     sayRemote();
     return sayUnread();
   }
@@ -344,18 +402,24 @@ async function runSetup(args: string[]): Promise<void> {
     }
   }
   // Said at the end, or it would hide which files were changed and which weren't.
-  const passcodeProblem = undo ? undefined : await offerPasscode(loadConfig(installedAt().config).operatorFile);
+  const own = undo ? undefined : loadConfig(installedAt().config);
+  const hadFinger = touchIdAppState() !== "none";
+  const finger = own !== undefined && (await offerTouchId(own, args.includes("--yes")));
+  const passcodeProblem = own && !finger ? await offerPasscode(own) : undefined;
   // An app that read its file before the change may write its old servers back.
   for (const plan of planAll()) {
     if (!updated.some((p) => p.target.file === plan.target.file) || plan.after === plan.before) continue;
     failed.set(plan.target.file, `It was updated, but then something else, probably ${plan.target.client}, changed it again: ${serversToChange(plan).map((s) => s.name).join(", ")}.`);
   }
   const finished = updated.filter((p) => !failed.has(p.target.file));
+  const approve = finger ? "Held calls ask for your finger, and wait at http://127.0.0.1:8788." : "Approve calls at http://127.0.0.1:8788.";
+  if (undo && unread.length === 0 && failed.size === 0 && removeTouchIdApp()) console.log("\nTouch ID is off again.");
   if (finished.length > 0) {
     const apps = failed.size > 0 ? finished.map((p) => p.target.client).join(" and ") : "the apps above";
-    console.log(`\nRestart ${apps} to finish.` + (undo ? "" : " Approve calls at http://127.0.0.1:8788. To take it all out: haltwing setup --undo"));
-  } else if (unread.length === 0 && failed.size === 0 && !project) console.log("\nNothing needed changing.");
-  if (project) console.log(`\nThis computer is ready for ${project.name}. Open it in your AI app, and restart the app if it is open already. Approve calls at http://127.0.0.1:8788`);
+    console.log(`\nRestart ${apps} to finish.` + (undo ? "" : ` ${approve} To take it all out: haltwing setup --undo`));
+  } else if (finger && !hadFinger && !project) console.log(`\nRestart your AI apps to finish. ${approve}`);
+  else if (unread.length === 0 && failed.size === 0 && !project) console.log("\nNothing needed changing.");
+  if (project) console.log(`\nThis computer is ready for ${project.name}. Open it in your AI app, and restart the app if it is open already. ${approve}`);
   sayRemote();
   if (failed.size > 0) {
     process.exitCode = 1;
@@ -521,7 +585,7 @@ async function main(): Promise<void> {
   const config = forProject ? loadOwnConfig() : loadConfig(configPath);
   config.agentId = getFlag(own, "--agent") ?? config.agentId;
 
-  if (cmd === "passcode") return setPasscode(config.operatorFile);
+  if (cmd === "passcode") return setPasscode(config);
 
   if (cmd === "reset") return resetEverything(config);
 
@@ -565,7 +629,7 @@ async function main(): Promise<void> {
     const serverId = getFlag(args, "--name") ?? new URL(upstream).hostname;
     const enableAirlockUi = !args.includes("--no-ui");
     const team = projectTeamOrStop();
-    registerRunning({ serverId, killSwitchFile: config.killSwitchFile, operatorFile: config.operatorFile });
+    registerRunning({ serverId, killSwitchFile: config.killSwitchFile, operatorFile: config.operatorFile, touchId: takesFinger(config) });
     const handle = await startMcpHttpProxy({
       serverId,
       port,
@@ -584,7 +648,7 @@ async function main(): Promise<void> {
     const port = Number(getFlag(args, "--port") ?? "8787");
     const enableAirlockUi = !args.includes("--no-ui");
     const team = projectTeamOrStop();
-    registerRunning({ serverId: "llm-proxy", killSwitchFile: config.killSwitchFile, operatorFile: config.operatorFile });
+    registerRunning({ serverId: "llm-proxy", killSwitchFile: config.killSwitchFile, operatorFile: config.operatorFile, touchId: takesFinger(config) });
     const handle = await startLlmHttpProxy({ port, upstreamBaseUrl: upstream, config, enableAirlockUi, team });
     console.log(`HALTWING LLM Proxy listening on ${handle.url} -> ${upstream}`);
     if (handle.uiUrl) console.log(`Airlock dashboard live at ${handle.uiUrl}`);
@@ -609,7 +673,7 @@ async function main(): Promise<void> {
     const serverId = team?.server?.id ?? name;
     const enableAirlockUi = !args.slice(0, sep).includes("--no-ui");
 
-    registerRunning({ serverId, killSwitchFile: config.killSwitchFile, operatorFile: config.operatorFile });
+    registerRunning({ serverId, killSwitchFile: config.killSwitchFile, operatorFile: config.operatorFile, touchId: takesFinger(config) });
     const proxy = new McpStdioProxy({
       serverId,
       command: targetCmd,

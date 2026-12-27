@@ -114,6 +114,8 @@ export interface HaltwingConfig {
   controlPlaneWebhookUrl?: string;
   /** What this person wants to be called in a channel that a team shares. Only ever set by hand. */
   developerName?: string;
+  /** Whether held calls may ask for a finger, on a Mac where `haltwing setup` turned that on. */
+  touchId: boolean;
   circuitBreaker: CircuitBreakerConfig;
   rules: PolicyRule[];
 }
@@ -142,6 +144,8 @@ export interface PendingApproval {
   help?: DecisionHelp;
   /** Set once the call was refused: that it never reached the server. */
   stopped?: string;
+  /** Whether a Touch ID popup asks for this call now, or there were enough popups lately. */
+  touchId?: "asking" | "enough";
 }
 
 export interface AuditEntry {

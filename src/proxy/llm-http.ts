@@ -5,8 +5,9 @@ import { CircuitBreakerShield, RESET_HINT } from "../shields/circuit-breaker.js"
 import { estimateLlmCostUsd, isListed, maxOutputOf, priceMultiplier } from "../shields/model-prices.js";
 import { killByPerson } from "../shields/kill.js";
 import { OperatorGate } from "../shields/operator.js";
-import { userKillFile } from "../shields/running.js";
+import { signedByTrustedProxy, userKillFile } from "../shields/running.js";
 import { ledgerFile, SpendLedger } from "../shields/spend-ledger.js";
+import { TouchId } from "../shields/touch-id.js";
 import type { HaltwingConfig } from "../types.js";
 import type { Team } from "../team/rules.js";
 import { stringsIn } from "../util/json.js";
@@ -201,7 +202,8 @@ export async function startLlmHttpProxy(options: {
 }): Promise<LlmProxyHandle> {
   const { port, upstreamBaseUrl, config, enableAirlockUi, team } = options;
   const normalizedUpstream = upstreamBaseUrl.replace(/\/+$/, "");
-  const operator = new OperatorGate(config.operatorFile);
+  const touchId = new TouchId(config.touchId, (msg) => void process.stderr.write(`[haltwing] ${msg}\n`));
+  const operator = new OperatorGate(config.operatorFile, touchId.wasOn, signedByTrustedProxy);
   const audit = new AuditLogger(config.auditLogPath, config.workspace, config.agentId);
   const circuit = new CircuitBreakerShield(
     config.circuitBreaker, config.killSwitchFile, operator, (since) => audit.spendSince(since),
@@ -372,6 +374,7 @@ export async function startLlmHttpProxy(options: {
     const airlock = new ApprovalAirlock({
       timeoutMs: config.approvalTimeoutMs,
       airlockBaseUrl: "",
+      touchId,
       onKill: (reason) => {
         killByPerson(circuit, reason);
         audit.tryLog("KILLSWITCH_ENGAGED", "BLOCK", { reason });

@@ -3,6 +3,7 @@ import type { ApprovalStatus, PendingApproval, RuleSeverity } from "../types.js"
 import { neverReached, type DecisionHelp } from "./explain.js";
 import { cutText, showHidden } from "./policy.js";
 import { TelegramApprovalBridge } from "./telegram.js";
+import { TouchId } from "./touch-id.js";
 
 interface Waiter {
   approval: PendingApproval;
@@ -45,6 +46,8 @@ export class ApprovalAirlock {
   private readonly isKilled: () => boolean;
   private readonly onSettled: (approval: PendingApproval) => void;
   private readonly telegram?: TelegramApprovalBridge;
+  /** Asks for a finger, where that is on. */
+  public readonly touchId: TouchId;
 
   constructor(options: {
     timeoutMs: number;
@@ -57,6 +60,7 @@ export class ApprovalAirlock {
     isKilled?: () => boolean;
     /** Called once for every held call, however it ended. */
     onSettled?: (approval: PendingApproval) => void;
+    touchId?: TouchId;
   }) {
     this.timeoutMs = options.timeoutMs;
     this.slackWebhookUrl = options.slackWebhookUrl;
@@ -64,6 +68,10 @@ export class ApprovalAirlock {
     this.onKill = options.onKill;
     this.isKilled = options.isKilled ?? (() => false);
     this.onSettled = options.onSettled ?? (() => {});
+    this.touchId = options.touchId ?? new TouchId(false);
+    this.touchId.onDecision = (id, decision) => void this.decide(id, decision, "operator:touch-id");
+    this.touchId.pageUrl = () => this.airlockBaseUrl;
+    this.touchId.isKilled = this.isKilled;
     if (options.telegramBotToken && options.telegramChatId) {
       this.telegram = new TelegramApprovalBridge({
         botToken: options.telegramBotToken,
@@ -86,6 +94,7 @@ export class ApprovalAirlock {
   /** Whatever is still held is refused, so nothing waits on a proxy that is going away. */
   public stop(): void {
     this.telegram?.stop();
+    this.touchId.stop();
     for (const id of [...this.waiters.keys()]) this.settle(id, "denied", "system:proxy-stopped");
   }
 
@@ -102,6 +111,14 @@ export class ApprovalAirlock {
   /** What a held call would do, with only the secrets left out. */
   public wholeCall(id: string): string | undefined {
     return this.waiters.get(id)?.wholeCall;
+  }
+
+  /** Someone pressed the button for it in the dashboard. Returns whether the call is still held here. */
+  public askTouchId(id: string): boolean {
+    this.expireOverdue();
+    const waiter = this.waiters.get(id);
+    if (waiter) this.touchId.ask(waiter.approval, waiter.wholeCall, true);
+    return waiter !== undefined;
   }
 
   /**
@@ -159,6 +176,7 @@ export class ApprovalAirlock {
     if (this.telegram) {
       void this.telegram.sendApprovalCard(approval);
     }
+    if (!signal?.aborted) this.touchId.ask(approval, wholeCall);
 
     const decision = await decisionPromise;
     signal?.removeEventListener("abort", onAbort);
@@ -186,7 +204,9 @@ export class ApprovalAirlock {
     if (!waiter) return null;
     clearTimeout(waiter.timer);
     this.waiters.delete(id);
+    this.touchId.close(id);
     const { approval } = waiter;
+    delete approval.touchId;
     approval.status = status;
     approval.decidedAt = new Date().toISOString();
     approval.decidedBy = decidedBy;
