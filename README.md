@@ -3,6 +3,8 @@
 **Zero-dependency local MCP & AI-Agent Kill-Switch Firewall.**  
 Stop destructive tool calls (`DROP TABLE`, rogue Stripe refunds, `.env` exfiltration), block MCP schema rug-pulls, and sever overnight `429` runaway token loops, while keeping raw credentials local.
 
+**Zero telemetry.** The CLI reports nothing to us: no calls, no logs, no usage numbers. It talks to your own servers, and to Slack or Telegram only if you connect them.
+
 ---
 
 ## The 3 Deterministic Shields
