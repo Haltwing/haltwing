@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import type { TeamCaps } from "../team/file.js";
 import type { CircuitBreakerConfig } from "../types.js";
 import type { Clearance, OperatorGate } from "./operator.js";
 import { noteOperatorKey } from "./running.js";
@@ -144,6 +145,7 @@ export class CircuitBreakerShield {
   private readonly gate?: OperatorGate;
   private readonly sharedSpend?: (sinceMs: number) => number;
   private readonly ledger?: SpendLedger;
+  private readonly teamCaps: TeamCaps;
   /** Any of these files stops this proxy. */
   private readonly watched: string[];
   /** The ones that were seen, so that removing them is noticed. */
@@ -171,19 +173,21 @@ export class CircuitBreakerShield {
    * With a gate, a kill is only lifted by a clearance the operator signed. `sharedSpend` returns
    * what every proxy on this config spent, so that the caps cover all of them and survive a restart.
    * `alsoWatch` is a second kill switch file, and `ledger` shares the cost of requests under way.
+   * `teamCaps` count beside the ones in `config`, so they can't raise them.
    */
   constructor(
     config: CircuitBreakerConfig,
     killSwitchFile: string,
     gate?: OperatorGate,
     sharedSpend?: (sinceMs: number) => number,
-    { alsoWatch, ledger }: { alsoWatch?: string; ledger?: SpendLedger } = {},
+    { alsoWatch, ledger, teamCaps }: { alsoWatch?: string; ledger?: SpendLedger; teamCaps?: TeamCaps } = {},
   ) {
     this.config = config;
     this.killSwitchFile = killSwitchFile && path.resolve(killSwitchFile);
     this.gate = gate;
     this.sharedSpend = sharedSpend;
     this.ledger = ledger;
+    this.teamCaps = teamCaps ?? {};
     this.watched = [...new Set([this.killSwitchFile, alsoWatch && path.resolve(alsoWatch)])].filter((f): f is string => Boolean(f));
   }
 
@@ -342,8 +346,8 @@ export class CircuitBreakerShield {
       killReason: this.killReason,
       spendHourUsd: Number(spendHourUsd.toFixed(6)),
       spendDayUsd: Number(spendDayUsd.toFixed(6)),
-      maxSpendHourUsd: this.config.maxSpendUsdPerHour,
-      maxSpendDayUsd: this.config.maxSpendUsdPerDay,
+      maxSpendHourUsd: Math.min(this.config.maxSpendUsdPerHour, this.teamCaps.maxSpendUsdPerHour ?? Infinity),
+      maxSpendDayUsd: Math.min(this.config.maxSpendUsdPerDay, this.teamCaps.maxSpendUsdPerDay ?? Infinity),
       recentErrorCount: this.errorTimestamps.length + this.failureTimestamps.length,
       totalBlocked: this.totalBlocked,
       totalAllowed: this.totalAllowed,
@@ -354,10 +358,16 @@ export class CircuitBreakerShield {
     const { spendHourUsd, spendDayUsd } = this.getStats(now);
     const spent = (own: number, ms: number) => Math.max(own, this.sharedSpend?.(now - ms) ?? 0);
     const { maxSpendUsdPerHour, maxSpendUsdPerDay } = this.config;
-    return [
-      { code: "SPEND_HOURLY_EXCEEDED", name: "hourly", cap: maxSpendUsdPerHour, setting: "maxSpendUsdPerHour", spent: spent(spendHourUsd, HOUR_MS) },
-      { code: "SPEND_DAILY_EXCEEDED", name: "daily", cap: maxSpendUsdPerDay, setting: "maxSpendUsdPerDay", spent: spent(spendDayUsd, 24 * HOUR_MS) },
+    const own = [
+      { code: "SPEND_HOURLY_EXCEEDED", name: "hourly", cap: maxSpendUsdPerHour, setting: "maxSpendUsdPerHour", spent: spent(spendHourUsd, HOUR_MS), team: false },
+      { code: "SPEND_DAILY_EXCEEDED", name: "daily", cap: maxSpendUsdPerDay, setting: "maxSpendUsdPerDay", spent: spent(spendDayUsd, 24 * HOUR_MS), team: false },
     ] as const;
+    // A person's own caps come first, so what happens at those stays the same.
+    const team = own.flatMap((budget) => {
+      const cap = this.teamCaps[budget.setting];
+      return cap !== undefined && cap < budget.cap ? [{ ...budget, cap, team: true, setting: `${budget.setting} in this project's .haltwing/config.json` }] : [];
+    });
+    return [...own, ...team];
   }
 
   /**
@@ -422,10 +432,12 @@ export class CircuitBreakerShield {
 
     // The budget is used up. If most of it is still there, only this one request is too big for it.
     // A tool call costs nothing. After a reset it must not turn the switch back on for what was spent before.
-    for (const { code, name, cap, spent } of this.budgets(now)) {
+    for (const { code, name, cap, spent, team } of this.budgets(now)) {
       const total = spent + costUsd;
       if (costUsd <= 0 || total <= cap || spent < NEARLY_SPENT * cap) continue;
-      const reason = `${name === "hourly" ? "Hourly" : "Daily"} spend cap exceeded ($${total.toFixed(4)} > $${cap.toFixed(2)})`;
+      const reason = `${name === "hourly" ? "Hourly" : "Daily"} spend cap ${team ? "in this project's team file " : ""}exceeded ($${total.toFixed(4)} > $${cap.toFixed(2)})`;
+      // The kill switch stops other projects too, and a repository must not be able to do that.
+      if (team) return this.refusal(code, `${reason}. Requests go through again when less was spent lately`);
       this.engageKillSwitch(reason);
       return this.refusal(code, reason);
     }

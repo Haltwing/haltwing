@@ -10,6 +10,7 @@ import { splitWrapped, type McpServerEntry } from "./shields/scanner.js";
 import { SchemaPinShield, type PinCopy } from "./shields/schema-pin.js";
 import { readLines } from "./audit/logger.js";
 import { loadConfig } from "./config.js";
+import type { HaltwingConfig } from "./types.js";
 
 type Json = Record<string, unknown>;
 
@@ -139,18 +140,38 @@ export function install(home = haltwingHome()): Installed {
   const tmp = `${installed.launcher}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, launcherScript(), { mode: 0o755 });
   fs.renameSync(tmp, installed.launcher);
-  if (!fs.existsSync(installed.config)) {
-    const at = (name: string) => path.join(home, name);
-    const config = {
-      lockfilePath: at("haltwing.lock.json"),
-      auditLogPath: at("haltwing.audit.jsonl"),
-      killSwitchFile: at("HALTWING_KILLSWITCH"),
-      operatorFile: at("operator.json"),
-    };
-    fs.writeFileSync(installed.config, JSON.stringify(config, null, 2) + "\n", { mode: 0o600 });
-  }
+  writeOwnConfig(home);
   return installed;
 }
+
+const ownPaths = (home: string) => {
+  const at = (name: string) => path.join(home, name);
+  return { lockfilePath: at("haltwing.lock.json"), auditLogPath: at("haltwing.audit.jsonl"), killSwitchFile: at("HALTWING_KILLSWITCH"), operatorFile: at("operator.json") };
+};
+
+/** The settings in a person's home folder. Never replaces them. */
+export function writeOwnConfig(home = haltwingHome()): string {
+  const { config } = installedAt(home);
+  fs.mkdirSync(home, { recursive: true, mode: 0o700 });
+  if (fs.existsSync(config)) return config;
+  // Several servers can start at once, and none may read a file that is only half there.
+  const tmp = `${config}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(ownPaths(home), null, 2) + "\n", { mode: 0o600 });
+  try {
+    fs.linkSync(tmp, config);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+  return config;
+}
+
+/**
+ * A person's own settings, whichever folder this runs in. A repository can hold a haltwing.config.json, and what
+ * it starts itself must not listen to that.
+ */
+export const loadOwnConfig = (home = haltwingHome()): HaltwingConfig => loadConfig(writeOwnConfig(home));
 
 const VERSION_FOLDER = /^(v?\d+\.\d+\.\d+[\w.-]*)$/;
 
@@ -375,7 +396,7 @@ export function planSetup(targets: SetupTarget[], installed: Installed, undo = f
  * The text of the file from before `setup`, if undoing leads back to exactly that content. A backup keeps the layout,
  * and what the entries don't say any more, such as that there were no `args`. Null if something else changed since.
  */
-function originalText(undone: Json, { agentId }: SetupTarget, home: string): string | null {
+export function originalText(undone: Json, { agentId }: SetupTarget, home: string): string | null {
   const contentOf = (root: Json) => {
     const copy = structuredClone(root);
     for (const { servers } of serverGroups(copy)) {
@@ -588,7 +609,7 @@ function serverGroups(root: Json): Array<{ project?: string; servers: Json }> {
 const identity = (agentId: string, inner: string[], entry: McpServerEntry, project?: string) =>
   JSON.stringify([agentId, inner, entry.env ?? null, project ?? null]);
 
-function stringifyLike(original: string, value: Json): string {
+export function stringifyLike(original: string, value: Json): string {
   const indent = /^[ \t]+(?=")/m.exec(original)?.[0] ?? (original.includes("\n") ? "  " : 2);
   return JSON.stringify(value, null, indent) + (original.endsWith("\n") ? "\n" : "");
 }

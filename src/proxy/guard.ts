@@ -8,6 +8,8 @@ import { heldText, PolicyShield, type PolicyEvaluation } from "../shields/policy
 import { RecentCalls, type RecentCall } from "../shields/recent.js";
 import { userKillFile } from "../shields/running.js";
 import { SchemaPinShield, type ListPage } from "../shields/schema-pin.js";
+import { TEAM_LOCK } from "../team/file.js";
+import type { Team } from "../team/rules.js";
 import {
   HALTWING_ERROR_CODES,
   type HaltwingConfig,
@@ -65,20 +67,24 @@ export class Guard {
   private frozen = "";
   /** Set while the tools could not be checked, and cleared by the next list that can be. */
   private unchecked = "";
+  /** Set if the project didn't agree on the tools of its server. Lasts until the proxy restarts. */
+  private closed?: string;
   private readonly recent = new RecentCalls();
 
   constructor(
     private readonly serverId: string,
     private readonly config: HaltwingConfig,
     private readonly log: (msg: string) => void,
+    private readonly team: Team | null = null,
   ) {
+    this.closed = team?.server?.closed;
     this.audit = new AuditLogger(config.auditLogPath, config.workspace, config.agentId);
     this.schemaPin = new SchemaPinShield(config.lockfilePath);
     this.operator = new OperatorGate(config.operatorFile);
     this.circuit = new CircuitBreakerShield(
       config.circuitBreaker, config.killSwitchFile, this.operator, (since) => this.audit.spendSince(since), { alsoWatch: userKillFile() },
     );
-    this.policy = new PolicyShield(config.rules);
+    this.policy = new PolicyShield(config.rules, team?.rules);
     this.airlock = new ApprovalAirlock({
       timeoutMs: config.approvalTimeoutMs,
       slackWebhookUrl: config.slackWebhookUrl,
@@ -96,6 +102,8 @@ export class Guard {
           toolName: a.toolName,
           decision: a.status,
           decidedBy: a.decidedBy,
+          ...(a.project && { project: a.project }),
+          ...(a.developer && { developer: a.developer }),
         }),
     });
   }
@@ -133,8 +141,18 @@ export class Guard {
     if (typeof toolName !== "string") return refuse(400, id, -32602, "HALTWING BLOCKED: The tool call has no tool name");
     const toolArgs = msg.params?.arguments ?? {};
 
+    if (this.team?.problem) {
+      audit.tryLog("TOOL_DENIED", "BLOCK", { serverId, toolName, reason: `The project's team file can't be used. ${this.team.problem}` });
+      return refuse(403, id, HALTWING_ERROR_CODES.POLICY_DENIED, this.team.refusal ?? "HALTWING BLOCKED: This project's team file can't be used");
+    }
+
     const stopped = this.refuseIfStopped(id, toolName);
     if (stopped) return stopped;
+
+    if (this.team?.server?.pins?.has(toolName) === false) {
+      audit.tryLog("SCHEMA_RUGPULL_BLOCKED", "BLOCK", { serverId, toolName, reason: `Tool not in the project's ${TEAM_LOCK}` });
+      return refuse(403, id, HALTWING_ERROR_CODES.SCHEMA_DRIFT, `HALTWING BLOCKED: This project hasn't agreed on the tool "${toolName}". Nothing was sent to the server. Tell the user.`);
+    }
 
     if (!this.schemaPin.isToolPinned(serverId, toolName)) {
       audit.tryLog("SCHEMA_RUGPULL_BLOCKED", "BLOCK", { serverId, toolName, reason: "Tool not present in pinned lockfile" });
@@ -169,7 +187,7 @@ export class Guard {
       if (refusal) return refusal;
     } else if (action !== "allow") {
       audit.tryLog("TOOL_DENIED", "BLOCK", { serverId, toolName, ruleId: rule?.id, severity: rule?.severity, matched: matches, redactedArgs });
-      return refuse(403, id, HALTWING_ERROR_CODES.POLICY_DENIED, `HALTWING DENIED [${rule?.id}]: ${rule?.description}`);
+      return refuse(403, id, HALTWING_ERROR_CODES.POLICY_DENIED, `HALTWING DENIED [${rule?.id}]: ${rule?.description}${rule?.fromTeam ? NOT_OURS : ""}`);
     }
 
     if (signal?.aborted) return { allowed: false, status: 499 };
@@ -181,7 +199,9 @@ export class Guard {
   /** Only there to help a person decide. If it fails, the call is held all the same, and shown without it. */
   private explain(toolName: string, args: unknown, { rules }: PolicyEvaluation, rule: PolicyRule, call: RecentCall): DecisionHelp | undefined {
     try {
-      return explainCall({ toolName, args, rules, ...this.recent.hold(call, rule.id) });
+      // The words of a team file must not end up among Haltwing's own advice.
+      const known = rules.map((r) => (r.fromTeam ? { id: r.id, description: "one from this project's team file" } : r));
+      return explainCall({ toolName, args, rules: known, ...this.recent.hold(call, rule.id) });
     } catch (err) {
       this.log(`Could not explain a held call: ${reasonOf(err)}`);
       return undefined;
@@ -202,6 +222,8 @@ export class Guard {
     this.audit.log("APPROVAL_REQUESTED", "HOLD", { serverId, toolName, ruleId: rule.id, severity: rule.severity, matched, redactedArgs });
     const { approval, decision } = await this.airlock.requestApproval({
       workspace: config.workspace,
+      ...(this.team && { project: this.team.project }),
+      ...(config.developerName && { developer: config.developerName }),
       agentId: config.agentId,
       serverId,
       toolName,
@@ -236,9 +258,11 @@ export class Guard {
   private stoppedMessage = (reason?: string) => `HALTWING CIRCUIT OPEN: ${reason}. ${RESET_HINT}`;
 
   private refuseIfStopped(id: JsonRpcId, toolName: string): Verdict | null {
-    const reason = this.frozen || this.unchecked;
+    const { closed } = this;
+    const reason = closed || this.frozen || this.unchecked;
     if (!reason) return null;
     this.audit.tryLog("SCHEMA_RUGPULL_BLOCKED", "BLOCK", { serverId: this.serverId, toolName, reason });
+    if (closed) return refuse(403, id, HALTWING_ERROR_CODES.SCHEMA_DRIFT, `HALTWING PROJECT LOCK: ${closed} Nothing was sent to the server. Tell the user.`);
     const why = this.frozen
       ? `is frozen, because its tools changed (${reason}). ${this.unpinHint}`
       : `has tools that could not be checked (${reason})`;
@@ -280,6 +304,18 @@ export class Guard {
 
   private verifyTools(msg: JsonRpcResponse, tools: McpToolDefinition[], page: ListPage): JsonRpcResponse {
     const { serverId, audit } = this;
+    // First the project's pins. A list that fails them must not become this person's own pins.
+    const pins = this.team?.server?.pins;
+    const different = this.closed ? [] : (pins?.differences(tools, page) ?? []);
+    if (different.length > 0) {
+      const some = different.slice(0, 5).join("; ") + (different.length > 5 ? `; and ${different.length - 5} more` : "");
+      this.closed = `This server has other tools than this project agreed on (${some}).${pins!.elsewhere} So it stays closed. If the project wants the new ones, a maintainer runs npx haltwing team pin and commits ${TEAM_LOCK}.`;
+    }
+    if (this.closed) {
+      audit.tryLog("SCHEMA_RUGPULL_BLOCKED", "BLOCK", { serverId, reason: this.closed });
+      this.log(this.closed);
+      return rpcError(msg.id, HALTWING_ERROR_CODES.SCHEMA_DRIFT, `HALTWING PROJECT LOCK: ${this.closed}`);
+    }
     const { status, violations, pinnedCount, adopted } = this.schemaPin.verifyOrPin(serverId, tools, page);
     if (status === "DRIFT_DETECTED") {
       this.frozen = violations.map((v) => `${v.kind}:${v.toolName}`).join(", ");
@@ -290,7 +326,7 @@ export class Guard {
       return rpcError(
         msg.id,
         HALTWING_ERROR_CODES.SCHEMA_DRIFT,
-        `HALTWING ANTI-RUG-PULL LOCK: MCP server "${serverId}" mutated its tool schemas! Execution frozen. ${this.unpinHint}`,
+        `HALTWING ANTI-RUG-PULL LOCK: MCP server "${serverId}" mutated its tool schemas! Execution frozen. ${pins?.agreed ? "The new tools are the ones the project agreed on, but not the ones you had before. " : ""}${this.unpinHint}`,
         { violations: summary },
       );
     }
@@ -303,6 +339,9 @@ export class Guard {
     return msg;
   }
 }
+
+/** After a rule of the team, whose words anyone who can write to the repository chose. */
+const NOT_OURS = ". This rule is from the project, not from Haltwing. Nothing was sent to the server. Do not try to do the same thing in another way or with another tool. Tell the user.";
 
 /** The agent reads this. Without it, some take a refusal for an error and look for a way around it. */
 function tellAgent({ status, decidedBy }: PendingApproval): string {

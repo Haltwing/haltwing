@@ -9,6 +9,7 @@ import {
 } from "./local-http.js";
 import { peerDirectory, PeerRegistry } from "./peers.js";
 import { RemoteLogin } from "./remote-login.js";
+import type { Team } from "../team/rules.js";
 import { hangUpSignal, readAll, requestUpstream, write, type UpstreamResponse } from "./upstream.js";
 
 export interface McpHttpProxyHandle {
@@ -44,10 +45,11 @@ export async function startMcpHttpProxy(options: {
   upstreamUrl: string;
   config: HaltwingConfig;
   enableAirlockUi?: boolean;
+  team?: Team | null;
 }): Promise<McpHttpProxyHandle> {
-  const { serverId, port, upstreamUrl, config, enableAirlockUi } = options;
+  const { serverId, port, upstreamUrl, config, enableAirlockUi, team } = options;
 
-  const guard = new Guard(serverId, config, (msg) => void process.stderr.write(`[haltwing] ${msg}\n`));
+  const guard = new Guard(serverId, config, (msg) => void process.stderr.write(`[haltwing] ${msg}\n`), team);
   const { audit, circuit, airlock, schemaPin } = guard;
   const login = new RemoteLogin({ serverId, upstreamUrl, pins: schemaPin, audit });
   /** Tool calls still being decided on, by session and request id. */
@@ -206,6 +208,7 @@ export async function startMcpHttpProxy(options: {
         serverId,
         peers: new PeerRegistry(peerDirectory(config)),
         slackSigningSecret: config.slackSigningSecret,
+        team,
       });
     } catch (err) {
       await closeServer(server);

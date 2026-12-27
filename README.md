@@ -87,7 +87,7 @@ Approve only if    you asked for this table to be deleted, and you have a backup
 
 The raw call is always below it. The help comes from the call itself, so it can't know what the server really does with it. If a call does several things, it names the worst and says that there is more.
 
-After **Deny**, **Kill agent** or no answer, the card says **STOPPED** and what never reached the server. The agent is told that a person said no, and not to try it another way.
+After **Deny**, **Kill agent** or no answer, the card says so, and what never reached the server. The agent is told that a person said no, and not to try it another way.
 
 ### Who can approve
 
@@ -105,6 +105,126 @@ A call that can't be checked, logged or approved is refused, never let through:
 - **The config has a mistake,** such as an unknown action or a cap that isn't a number: Haltwing says which setting and doesn't start. `haltwing kill` still works.
 - **The remote server redirects to another host:** the call isn't sent there.
 
+### Teams
+
+A repository can carry its own Haltwing rules, and the list of tools its MCP servers may have. Everyone who works on it gets both.
+
+**Once, by one person,** in the repository:
+
+```bash
+npx haltwing@latest team init
+```
+
+This shows what it will change and asks first. It
+
+- writes `.haltwing/config.json`, with a few rules to start from. Change them to fit your team.
+- puts Haltwing in front of the servers in `.mcp.json` (Claude Code) and `.cursor/mcp.json` (Cursor). It keeps a copy of the old files, and `npx haltwing team init --undo` puts them back.
+- asks if it may start those servers once, to write down their tools in `.haltwing/lock.json`. It calls no tool. To do this later, or again after an update: `npx haltwing team pin`.
+
+Then commit the files. Nothing in them is secret or belongs to one computer.
+
+**Once, by each teammate,** from the folder above their copy:
+
+```bash
+npx haltwing@latest setup <folder of the project>
+```
+
+This says in plain words what the project adds, asks, and sets up their own Haltwing with their own passcode. It starts nothing of the project. Don't run `npx` inside a copy of a project that you don't trust yet: npx may then start a program that the project brings along.
+
+```json
+{
+  "version": 1,
+  "rules": [
+    {
+      "id": "hold-live-db",
+      "action": "require_approval",
+      "tool": "*",
+      "text": ["drop table", "acme-production"],
+      "note": "Ask before you touch the live database."
+    }
+  ],
+  "caps": { "maxSpendUsdPerDay": 20 }
+}
+```
+
+- `action` is `require_approval` or `deny`. `tool` is looked for in the tool's name, and `text` in the rest of the call. Without `text`, every call to the tool counts. Both take one text or a list, ignore capitals, and `*` stands for anything.
+- **The folder can only make things stricter.** Anyone who can write to the repository can change it, so it can't allow a call, raise a cap, or touch a person's own rules and settings. Its notes are shown as the words of their author, not as advice from Haltwing.
+- **A server with other tools than the project agreed on is closed,** and the message says which tool changed. A server that isn't in the lock file, or has another command there, isn't started. A match skips nothing: each person's own pins and rules still count. So after an agreed change, each person is asked to look once as well.
+- **Every teammate has to get the same server,** so `team pin` refuses a package without an exact version and a Docker image without a digest. If a server's tools depend on who uses it, `npx haltwing team pin --per-person <server>` leaves its tools to each person's own pins. Some servers have other tools on other systems. Then the message says on which system they were pinned.
+- **If a file has a mistake, every tool call in that project is refused** until it is fixed. `npx haltwing team check` says what is wrong.
+- `caps` count for `llm-proxy` when you start it inside the project. They are compared with everything that person spent through Haltwing, in other projects too. As with the other caps, one last request can go past them.
+- Haltwing reads the folder when an app starts it, so restart the app after a change. Folders further down count too, for an app that is started there. It never looks above the root of the git repository.
+- The servers of the project are started with `npx`. So each teammate needs Node 20 or newer where their app finds it, and internet when a server starts.
+- Remote servers (with a `url`) are not covered here. `team init` names them.
+
+| App | Are the project's rules used? |
+| --- | --- |
+| Claude Code | Yes, for the folder you start it in. |
+| Cursor | Yes, for the folders that are open. |
+| Claude Desktop, in chat | No. It doesn't say which project you work on, so only each person's own rules count. |
+
+The dashboard names each project whose rules are on, so look there if you aren't sure.
+
+#### Check every pull request
+
+`team init` offers to create `.github/workflows/haltwing.yml` and `.github/CODEOWNERS`. It never changes ones that are there; then it prints what to add. Later, or without questions:
+
+```bash
+npx haltwing team init --github --owner @your-org/your-team
+```
+
+| In the pull request | What happens |
+| --- | --- |
+| A new or changed MCP server without Haltwing in front, or without agreed tools | Red |
+| A rule removed or weakened, a cap raised, agreed tools given up | Red |
+| A key or password in an MCP config or in `.haltwing` | Red, and nobody can let it through |
+| A file in `.haltwing` that can't be used | Red, and nobody can let it through |
+| A change of `.haltwing/lock.json`, a Haltwing workflow, CODEOWNERS or `.npmrc` | A warning: a maintainer has to look |
+
+The first pull request that adds `.haltwing` only gets notes for servers that were there before.
+
+**To let something weaker through on purpose,** a maintainer puts the label `haltwing-approved` on the pull request (create the label once). The check runs again, turns green and names who did it. That counts for this state only: after another push, or another label, take it off and put it on again. GitHub lets anyone with triage or write access set labels, so the review below is what really decides.
+
+**This only holds with branch protection.** A pull request can also edit the workflow that checks it. So in the settings of your main branch, turn on:
+
+- *Require a pull request before merging*, with *Require review from Code Owners* and *Dismiss stale pull request approvals*
+- *Require status checks to pass*, and choose `haltwing`
+- *Do not allow bypassing the above settings*. Without it, admins can merge anyway.
+
+Without these, the check only informs. What GitHub's docs say about plans (read on Dec 26, 2026): for private repositories, [protected branches and code owners come with Pro, Team and Enterprise](https://docs.github.com/en/get-started/learning-about-github/githubs-plans), not with Free. Newer [rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets) on private repositories need Team or Enterprise. [Code owners](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners) need write access, and aren't asked while a pull request is a draft. GitHub doesn't let people approve their own pull request, so a team needs two code owners.
+
+With a merge queue, a pull request that needs the label turns red again in the queue, because the label isn't known there.
+
+#### One channel for the team
+
+Each person's Haltwing sends its own messages, and each person approves on their own computer. If several people send to one channel, say who you are: add `"developerName": "Ana"` to `~/.haltwing/haltwing.config.json`. Haltwing never takes a name or email from git. Messages then name the person, the project, the tool and what the call would do. The log on that person's computer records who decided.
+
+- **Telegram:** make one bot per person and put all of them in one group. Each person sets their own bot's token and the group's id. Don't share one bot between people, or their computers take each other's answers. **Everyone in that group can approve, deny and stop calls for everyone else,** without a passcode. So only add people you would trust with that.
+- **Slack:** messages work for everyone. The buttons reach only the one computer that Slack is set up to call, so approve in your own dashboard.
+
+Tokens and webhook addresses never belong in the repository. A team file that has one is refused.
+
+#### What it stops, and what it doesn't
+
+It stops these, for calls and servers that go through Haltwing:
+
+- An MCP server that comes in through the repository and that nobody agreed on.
+- A tool that changes silently after the team agreed on it.
+- Keys that are written into an MCP config or into `.haltwing` in a pull request, if the check is required. It looks at those files only, and knows common kinds of keys, not all.
+- Tool calls that match a rule, such as `drop table`, until a person approves.
+
+It doesn't stop these:
+
+- Someone, or an agent with a terminal, who runs `psql` or `git push --force` directly.
+- A teammate who has no Haltwing, for everything except the project's own servers. Or one who changes the files on their own computer.
+- Anything outside MCP: the file and terminal tools of an AI app, packages that `npm install` runs, app settings and hooks in the repository.
+- Remote servers in the project's MCP config, and MCP configs of apps other than Claude Code and Cursor.
+- A dangerous call that is worded so that no rule matches it.
+- A server that does something else than its tool descriptions say. The lock holds what a server says about its tools, not its code.
+- Viruses. It isn't an antivirus.
+
+Two more things to know. A maintainer who approves without reading lets everything in. And on Windows this is new and was not tried on a real Windows computer.
+
 ### Remote servers that need a login
 
 Point your app at the local address that `mcp-http` prints, and log in as usual. The browser opens the server's own login page and ends on your app's page. Haltwing passes codes and tokens along without storing or logging them.
@@ -118,6 +238,8 @@ The login server is pinned in the lockfile the first time. If the MCP server lat
 ```bash
 npx haltwing scan --repo --fail-on high
 ```
+
+If the repository has [rules for the team](#teams), the action also checks those. [Here is what turns it red](#check-every-pull-request). Give `actions/checkout` `fetch-depth: 0` for that. Elsewhere: `npx haltwing team check --base origin/main`.
 
 ### For agents
 

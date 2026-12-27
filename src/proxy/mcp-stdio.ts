@@ -1,9 +1,11 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import type { HaltwingConfig, JsonRpcRequest, JsonRpcResponse } from "../types.js";
+import { HALTWING_ERROR_CODES, type HaltwingConfig, type JsonRpcRequest, type JsonRpcResponse } from "../types.js";
 import { duplicateKey } from "../util/json.js";
+import { spawnable } from "../util/spawnable.js";
 import { LineSplitter } from "../util/lines.js";
 import { startAirlockServer, type AirlockServerHandle } from "./airlock-ui.js";
 import { askedBy, Guard, isServerFailure, type Asked } from "./guard.js";
+import type { Team } from "../team/rules.js";
 import { parseClientMessage } from "./local-http.js";
 import { peerDirectory, PeerRegistry } from "./peers.js";
 
@@ -13,11 +15,13 @@ export interface McpProxyOptions {
   args: string[];
   config: HaltwingConfig;
   enableAirlockUi?: boolean;
+  /** Rules that the project adds to the ones in `config`. */
+  team?: Team | null;
   onLog?: (msg: string) => void;
 }
 
 /** With these the wrapped server could approve its own calls, or read the alerts. */
-const OWN_SECRETS = [
+export const OWN_SECRETS = [
   "HALTWING_SLACK_SIGNING_SECRET",
   "HALTWING_SLACK_WEBHOOK",
   "HALTWING_TELEGRAM_BOT_TOKEN",
@@ -45,7 +49,7 @@ export class McpStdioProxy {
 
   constructor(options: McpProxyOptions) {
     this.options = options;
-    this.guard = new Guard(options.serverId, options.config, (msg) => this.log(msg));
+    this.guard = new Guard(options.serverId, options.config, (msg) => this.log(msg), options.team);
     ({
       audit: this.audit,
       schemaPin: this.schemaPin,
@@ -123,6 +127,7 @@ export class McpStdioProxy {
         serverId: this.options.serverId,
         peers: new PeerRegistry(peerDirectory(this.options.config)),
         slackSigningSecret: this.options.config.slackSigningSecret,
+        team: this.options.team,
       });
       const { airlockPort } = this.options.config;
       const moved = airlockPort !== 0 && !this.uiHandle.url.endsWith(`:${airlockPort}`);
@@ -130,9 +135,14 @@ export class McpStdioProxy {
       if (!this.operator.record()) this.log("No operator passcode yet, so held calls can only be denied. Run: haltwing passcode");
     }
 
+    const { team } = this.options;
+    const closed = team?.server && (team.problem ? team.refusal : team.server.closed && `HALTWING PROJECT LOCK: ${team.server.closed}`);
+    if (closed) return this.answerUnstarted(closed);
+
     const env = { ...process.env };
     for (const name of OWN_SECRETS) delete env[name];
-    const child = spawn(this.options.command, this.options.args, { stdio: ["pipe", "pipe", "pipe"], env });
+    const { command, args } = spawnable(this.options.command, this.options.args);
+    const child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"], env });
     this.child = child;
     let exitCode: number | undefined;
     child.on("error", (err: NodeJS.ErrnoException) => {
@@ -211,6 +221,35 @@ export class McpStdioProxy {
     process.stdin.on("error", shutDown);
     process.stdout.on("error", shutDown);
     for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, shutDown);
+  }
+
+  /**
+   * For a server of a project that the project didn't agree on. It isn't even started: an app that once got a yes for
+   * this name may not ask again when a pull changes the command behind it. The app hears why instead.
+   */
+  private answerUnstarted(why: string): void {
+    this.log(`Not started. ${why}`);
+    this.audit.tryLog("SCHEMA_RUGPULL_BLOCKED", "BLOCK", { serverId: this.options.serverId, reason: `Not started. ${why}` });
+    const send = (msg: object) => void process.stdout.write(`${JSON.stringify(msg)}\n`);
+    const fromClient = new LineSplitter((line) => {
+      if (!line.trim()) return;
+      const parsed = parseClientMessage(line);
+      if ("refusal" in parsed) return send(parsed.refusal);
+      const { id, method, params } = parsed.message;
+      if (method === "tools/call") return void this.handleClientMessage(parsed.message, () => {}, send);
+      if (!method || id === undefined || id === null) return;
+      if (method === "ping") send({ jsonrpc: "2.0", id, result: {} });
+      else if (method === "initialize") {
+        const serverInfo = { name: "haltwing", version: "1" };
+        send({ jsonrpc: "2.0", id, result: { protocolVersion: params?.protocolVersion ?? "2025-06-18", capabilities: { tools: {} }, serverInfo, instructions: why } });
+      } else send({ jsonrpc: "2.0", id, error: { code: HALTWING_ERROR_CODES.SCHEMA_DRIFT, message: why } });
+    });
+    const end = () => void this.stop().finally(() => process.exit(0));
+    process.stdin.on("data", (chunk: Buffer) => fromClient.push(chunk));
+    process.stdin.on("end", end);
+    process.stdin.on("error", end);
+    process.stdout.on("error", end);
+    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, end);
   }
 
   public async stop(): Promise<void> {

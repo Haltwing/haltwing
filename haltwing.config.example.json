@@ -6,7 +6,7 @@
   "auditLogPath": "./haltwing.audit.jsonl",
   "killSwitchFile": "./HALTWING_KILLSWITCH",
   "airlockPort": 8788,
-  "approvalTimeoutMs": 60000,
+  "approvalTimeoutMs": 110000,
   "slackWebhookUrl": "",
   "circuitBreaker": {
     "maxSpendUsdPerHour": 10,

@@ -14,6 +14,17 @@ export interface PolicyEvaluation {
   rules: PolicyRule[];
 }
 
+/** Rules that are added to a person's own. They can hold or refuse a call, and never let one through. */
+export interface ExtraRules {
+  match(toolNames: string[], texts: string[], args: unknown): ExtraMatch[];
+}
+
+export interface ExtraMatch {
+  rule: PolicyRule;
+  /** What it matched, to show. */
+  lines: string[];
+}
+
 /** How many matches a person gets to read. The rest are counted. */
 const MAX_SHOWN = 8;
 const MAX_ARGS = 1500;
@@ -35,7 +46,7 @@ const SECRET_PATTERNS: RegExp[] = [
 const SECRET_KEY = /passw(or)?d|passphrase|secret|api[_-]?key|private[_-]?key|token|authorization|credential/i;
 
 /** The patterns above miss `"password": "…"`, because of the quote between the name and the colon. */
-const hideNamedSecrets = (key: string, value: unknown) =>
+export const hideNamedSecrets = (key: string, value: unknown) =>
   typeof value === "string" && value && SECRET_KEY.test(key) ? "[REDACTED_SECRET]" : value;
 
 /** Characters that change what a person reads without being seen: text direction, zero width, control codes. */
@@ -87,7 +98,10 @@ export class PolicyShield {
     argRegex?: RegExp;
   }>;
 
-  constructor(rules: PolicyRule[]) {
+  private readonly extra?: ExtraRules;
+
+  constructor(rules: PolicyRule[], extra?: ExtraRules) {
+    this.extra = extra;
     this.compiled = rules.map((rule) => ({
       rule,
       toolRegex: new RegExp(rule.toolPattern, "i"),
@@ -110,16 +124,20 @@ export class PolicyShield {
     const matching = this.compiled.filter(
       ({ toolRegex, argRegex }) => names.some((name) => toolRegex.test(name)) && (!argRegex || texts.some((text) => argRegex.test(text))),
     );
-    // The strictest one decides. Between equals it's the most severe, then the first.
-    const sorted = matching.toSorted(
-      ({ rule: a }, { rule: b }) =>
-        ACTION_PRIORITY[b.action] - ACTION_PRIORITY[a.action] || SEVERITY_PRIORITY[b.severity] - SEVERITY_PRIORITY[a.severity],
+    const extra = (this.extra?.match(names, texts, args) ?? []).filter((m) => m.rule.action !== "allow");
+    // The strictest one decides. Between equals it's a person's own, then the most severe, then the first.
+    const sorted = [...matching, ...extra].map((m) => m.rule).toSorted(
+      (a, b) =>
+        ACTION_PRIORITY[b.action] - ACTION_PRIORITY[a.action] ||
+        Number(b.fromTeam !== true) - Number(a.fromTeam !== true) ||
+        SEVERITY_PRIORITY[b.severity] - SEVERITY_PRIORITY[a.severity],
     );
     const [winner] = sorted;
-    const action = winner?.rule.action ?? "allow";
-    const rules = sorted.map((m) => m.rule).filter((rule) => rule.action !== "allow");
-    const matches = action === "allow" ? [] : this.describe(matching.filter((m) => m.rule.action !== "allow"), toolName, args);
-    return { action, matchedRule: winner?.rule, redactedArgs: cutText(wholeCall, MAX_ARGS), wholeCall, matches, rules };
+    const action = winner?.action ?? "allow";
+    const rules = sorted.filter((rule) => rule.action !== "allow");
+    const matches =
+      action === "allow" ? [] : [...this.describe(matching.filter((m) => m.rule.action !== "allow"), toolName, args), ...extra.flatMap((m) => m.lines)];
+    return { action, matchedRule: winner, redactedArgs: cutText(wholeCall, MAX_ARGS), wholeCall, matches, rules };
   }
 
   /** Reads the whole call, so that what a rule caught can't hide in the part that is cut from the arguments. */
@@ -139,7 +157,7 @@ export class PolicyShield {
     for (const { rule, argRegex } of matching) {
       if (!argRegex) {
         found++;
-        lines.push(`[${rule.id}] the tool's name: ${oneLine(toolName, 100)}`);
+        lines.push(`[${rule.id}] the tool's name: ${cutLine(toolName, 100)}`);
         continue;
       }
       const results = readings
@@ -181,7 +199,7 @@ export class PolicyShield {
 export const splitWords = (name: string) => name.replace(/([a-z0-9])([A-Z])/g, "$1_$2").replace(/([A-Z])([A-Z][a-z])/g, "$1_$2");
 
 /** White space becomes one space, because a line break or 400 spaces can push the rest out of sight. */
-const oneLine = (text: string, max: number) => {
+export const cutLine = (text: string, max: number) => {
   const flat = showHidden(text.replace(/\s+/g, " "));
   return flat.length <= max ? flat : `${flat.slice(0, max - 60)} ...[${flat.length - max + 30} characters]... ${flat.slice(-30)}`;
 };
@@ -206,7 +224,7 @@ function findPlaces(texts: string[], regex: RegExp): Array<{ text: string; place
           showHidden(part.replace(/\s+/g, " ")),
         );
         const cut = after.length > 60 || end + 4000 < text.length;
-        return `${before.length > 40 ? "..." : ""}${before.slice(-40)}${oneLine(match[0], 120)}${after.slice(0, 60)}${cut ? "..." : ""}`.trim();
+        return `${before.length > 40 ? "..." : ""}${before.slice(-40)}${cutLine(match[0], 120)}${after.slice(0, 60)}${cut ? "..." : ""}`.trim();
       },
     })),
   );

@@ -84,6 +84,8 @@ export interface PolicyRule {
   toolPattern: string;
   argPattern?: string;
   severity: RuleSeverity;
+  /** From the team file of the project, which anyone who can write to the repository can change. */
+  fromTeam?: boolean;
 }
 
 export interface CircuitBreakerConfig {
@@ -110,6 +112,8 @@ export interface HaltwingConfig {
   telegramBotToken?: string;
   telegramChatId?: string;
   controlPlaneWebhookUrl?: string;
+  /** What this person wants to be called in a channel that a team shares. Only ever set by hand. */
+  developerName?: string;
   circuitBreaker: CircuitBreakerConfig;
   rules: PolicyRule[];
 }
@@ -121,6 +125,9 @@ export interface PendingApproval {
   createdAt: string;
   expiresAt: string;
   workspace: string;
+  /** The folder of the project whose rules count, and whose computer this is. For channels that a team shares. */
+  project?: string;
+  developer?: string;
   agentId: string;
   serverId: string;
   toolName: string;

@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.4.0
+
+A team can now share rules, and the tools of its MCP servers, by committing them to its repository. In a project without a `.haltwing` folder, what gets held, blocked or allowed has not changed.
+
+### How to upgrade
+
+- **If you ran `haltwing setup`:** run `npx haltwing@latest setup`, then restart your AI apps.
+- **Otherwise:** use `haltwing@0.4.0` where you start it, and restart it.
+
+Your config, passcode, pinned tools and audit log carry over. Older versions ignore the `.haltwing` folder of a project.
+
+### New
+
+- **`.haltwing/config.json` adds rules for everyone who works on a repository.** Haltwing reads it when Claude Code or Cursor starts it for that project. Claude Desktop chat doesn't say which project you work on, so it isn't used there.
+- **`.haltwing/lock.json` holds the tools the project agreed on.** A server that shows other tools is closed, with the names of the ones that changed. A server the project hasn't agreed on isn't started. Your own pins and rules still count as well.
+- **Both can only make things stricter.** They can't allow a call, or change anyone's own rules and settings. If one has a mistake, every tool call in that project is refused, and the message says how to fix it.
+- **`haltwing team init`** writes the folder and puts Haltwing in front of the servers in `.mcp.json` and `.cursor/mcp.json`. It shows the changes, asks, and `--undo` takes them back.
+- **`haltwing team pin`** starts those servers once, after asking, and writes down their tools.
+- **`haltwing setup <folder>`** says what a cloned project adds, asks, and sets up this computer. It starts nothing of the project.
+- **`haltwing team check`** says if the folder can be used. With `--base <git ref>` it fails if something is weaker than it was there: a rule, a cap, or a server without Haltwing or without agreed tools.
+- **The GitHub action does that check on pull requests,** and warns when a maintainer has to look at a changed lock file or workflow. The label `haltwing-approved` lets a weaker state through on purpose. `team init --github --owner @your-org/your-team` adds the workflow and CODEOWNERS.
+- **Messages in a shared channel can say whose computer it is.** Set `developerName` yourself. They also name the project, and the log records both next to who decided.
+- **You can see that it is on:** in the log when a proxy starts, in the dashboard, and in the name of the rule on a held call, which starts with `team:`. `GET /api/state` has a new field `team`.
+- **On Windows, Haltwing can start servers that use `npx`.** Checked with a stand-in, not on a real Windows computer.
+
+### In the dashboard
+
+- **A held call waits 110 seconds for an answer, not 60.** If your config sets `approvalTimeoutMs`, your own time stays.
+- **You see what became of a call.** After Approve once, Deny, Kill agent or no answer, the card turns into its result, and then moves into the audit trail as its own line. If your computer is set to less motion, it only fades.
+- **After an approval it says that the call was let through to its server.** It doesn't say that the call worked, because Haltwing doesn't look at the answer.
+- **"You missed 1 call" stays until you press Got it,** if nobody answered in time while the page was open.
+- **Keys meant for another window press nothing.** Tab, Enter and Space do nothing for 1.5 seconds after you come to the page. Before, Tab and then Enter could stop all agents. The passcode box works at once. And **Stop all agents** only listens to the keyboard once it has had its ring for 0.8 seconds. A click still works at once.
+- **A button that moves under a mouse that is still can't be pressed for 2 seconds,** or until you move the mouse.
+
+### Fixed
+
+- `haltwing scan` printed a file name with a line break as it was, so a pull request could write lines of its own into a CI log.
+- `haltwing scan` took a database URL with a variable as its password, like `postgres://app:${DB_PASS}@host`, for a leaked password.
+- A Telegram user without a username is recorded with their number, because anyone can choose any first name.
+
+It covers only calls that go through Haltwing. Each person still approves their own calls, on their own computer.
+
 ## 0.3.1
 
 The local dashboard has a new look, and it is harder to miss a call that waits for you. What gets held, blocked or allowed has not changed.

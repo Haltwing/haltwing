@@ -8,6 +8,7 @@ export * from "./shields/approval.js";
 export * from "./shields/telegram.js";
 export * from "./shields/operator.js";
 export * from "./shields/scanner.js";
+export { loadTeam, type Team } from "./team/rules.js";
 export * from "./proxy/airlock-ui.js";
 export * from "./proxy/mcp-stdio.js";
 export * from "./proxy/mcp-http.js";

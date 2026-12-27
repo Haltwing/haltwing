@@ -30,7 +30,7 @@ export const SECRET_REGEXES: Array<{ label: string; regex: RegExp }> = [
   { label: "GitHub personal token", regex: /\bgh[pousr]_[a-zA-Z0-9]{20,}\b/ },
   { label: "AWS access key", regex: /\bAKIA[0-9A-Z]{16}\b/ },
   { label: "JWT / Supabase service_role key", regex: /\beyJ[a-zA-Z0-9_-]{15,}\.[a-zA-Z0-9_-]{15,}\.[a-zA-Z0-9_-]{15,}\b/ },
-  { label: "Database URL with embedded password", regex: /\b(postgres|postgresql|mysql|mongodb(\+srv)?):\/\/[^:\s/]+:[^@\s/]+@/i },
+  { label: "Database URL with embedded password", regex: /\b(postgres|postgresql|mysql|mongodb(\+srv)?):\/\/[^:\s/]+:(?!\$\{[\w:]+\}@)[^@\s/]+@/i },
 ];
 
 const HIGH_PRIV_SERVER_HINTS =

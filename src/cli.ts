@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { AuditLogger, verifyAuditLog } from "./audit/logger.js";
 import { DEFAULT_CONFIG, loadConfig } from "./config.js";
@@ -13,7 +14,12 @@ import { proxiesWithOtherPasscode, registeredProxies, registerRunning, stillOthe
 import { atLeast, githubAnnotation, redactReport, SEVERITIES } from "./shields/scan-output.js";
 import { discoverLocalMcpConfigs, discoverRepoMcpConfigs, scanMcpConfigFile, type FindingSeverity, type ScanReport } from "./shields/scanner.js";
 import { SchemaPinShield } from "./shields/schema-pin.js";
-import { install, installedAt, packageVersion, isLocalAddress, planSetup, readPinHistory, remoteHelp, serversToChange, setupTargets, startProblem, updateFile, type FilePlan, type PlannedServer } from "./setup.js";
+import { install, installedAt, packageVersion, isLocalAddress, planSetup, readPinHistory, remoteHelp, loadOwnConfig, serversToChange, setupTargets, startProblem, updateFile, writeOwnConfig, type FilePlan, type PlannedServer } from "./setup.js";
+import { checkTeam } from "./team/check.js";
+import { initTeam, pinTeam } from "./team/init.js";
+import { describeClone } from "./team/clone.js";
+import { projectFolders, shown, TEAM_FILE } from "./team/file.js";
+import { loadTeam, type Started, type Team } from "./team/rules.js";
 import { ask, isInteractive } from "./util/prompt.js";
 import type { HaltwingConfig } from "./types.js";
 
@@ -27,10 +33,11 @@ Usage:
   haltwing init
       Write a default haltwing.config.json into the current directory.
 
-  haltwing setup [--dry-run] [--yes] [--undo]
+  haltwing setup [folder of a project] [--dry-run] [--yes] [--undo]
       Protect every local MCP server in Claude Desktop, Claude Code and Cursor.
       After an upgrade, run it again to move them to the new version.
       Shows the changes and asks first, and keeps a copy of each file it edits.
+      If the project shares Haltwing rules (.haltwing), it says what they add. It starts nothing of the project.
 
   haltwing passcode
       Set the operator passcode that approving a call and resetting the kill switch need.
@@ -51,6 +58,22 @@ Usage:
       unpinned npx rug-pull vectors, and unprotected high-privilege MCP servers.
       --repo checks every MCP config under the current folder instead. With --fail-on the exit
       code is 1 if anything is at least that serious. An unreadable file always exits 2.
+
+  haltwing team init [--dry-run] [--yes] [--undo] [--github] [--owner <@name or @org/team>]
+      For a repository that a team shares: write .haltwing with rules to start from, and put Haltwing in front of
+      the servers in its .mcp.json and .cursor/mcp.json. Shows the changes and asks first.
+      --github also adds a check for pull requests, and --owner says who has to review changes to all of this.
+      Neither ever changes a workflow or CODEOWNERS that is there already.
+
+  haltwing team pin [<server>...] [--yes] [--per-person]
+      Write the tools of the repository's servers to .haltwing/lock.json, so that every teammate gets those and no
+      others. Has to start the servers once, and asks before it does. --per-person is for servers whose tools
+      depend on who uses them.
+
+  haltwing team check [--base <git ref>]
+      Say if the team files in this repository can be used, and what they do. With --base the exit code is 1
+      if something is weaker than in that commit: a rule or cap, or a server without Haltwing or without agreed
+      tools. A file that can't be used, or a new key in one, exits 2.
 
   haltwing kill [reason]
       Stop every running proxy of yours, whichever folder you are in, and any that starts later.
@@ -198,19 +221,45 @@ function describePlan(plan: FilePlan): void {
   }
 }
 
+/** Lets a person choose their passcode if there is none yet. Returns what went wrong. */
+async function offerPasscode(operatorFile: string): Promise<unknown> {
+  if (new OperatorGate(operatorFile).record()) return undefined;
+  if (!isInteractive()) {
+    console.log("\nStill to do, by you and not your agent: run `haltwing passcode` in a terminal. Until then held calls can only be denied.");
+    return undefined;
+  }
+  console.log("\nChoose the passcode you will approve calls with. Don't give it to an agent.");
+  return setPasscode(operatorFile).then(() => undefined, (err: unknown) => err);
+}
+
 async function runSetup(args: string[]): Promise<void> {
-  if (process.platform === "win32") throw new Error("setup supports macOS and Linux for now. On Windows, wrap each server by hand.");
-  const typo = args.slice(1).find((a) => !["--undo", "--yes", "--dry-run"].includes(a));
+  const typo = args.slice(1).find((a) => a.startsWith("-") && !["--undo", "--yes", "--dry-run"].includes(a));
   if (typo !== undefined) throw new Error(`setup doesn't know ${typo}. Nothing was changed. It takes --dry-run, --yes and --undo.`);
+  const [folder, ...others] = args.slice(1).filter((a) => !a.startsWith("-"));
+  if (others.length > 0) throw new Error("setup takes one folder. Nothing was changed.");
+  if (folder !== undefined && args.includes("--undo")) throw new Error("setup --undo takes no folder. Nothing was changed. To take Haltwing out of a project: npx haltwing team init --undo");
+  if (folder !== undefined && !fs.statSync(folder, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`setup doesn't know ${folder}. Nothing was changed. There is no folder with that name here.`);
+  const project = args.includes("--undo") ? null : describeClone(folder ?? process.cwd(), packageVersion());
+  if (folder !== undefined && !project) throw new Error(`${shown(folder, 200)} shares no Haltwing rules: there is no .haltwing folder in it. Nothing was changed.`);
+  if (process.platform === "win32" && project) {
+    // The servers of the project come with Haltwing in front, so this is all that is left to do.
+    if (args.includes("--dry-run")) return console.log("\nDry run: nothing was changed.");
+    if (!args.includes("--yes") && !/^(y|yes)?$/i.test((await ask(`\nSet this computer up for ${project.name}? [Y/n] `)).trim())) return console.log("Nothing was changed.");
+    const problem = await offerPasscode(loadConfig(writeOwnConfig()).operatorFile);
+    if (problem) throw problem;
+    return console.log(`\nReady for ${project.name}. The servers in your own settings are not covered on Windows yet.`);
+  }
+  if (process.platform === "win32") throw new Error("setup supports macOS and Linux for now. On Windows, wrap each server by hand.");
   const undo = args.includes("--undo");
   const targets = setupTargets();
-  if (targets.length === 0) {
+  if (targets.length === 0 && !project) {
     console.log("No Claude Desktop, Claude Code or Cursor config found.");
     return;
   }
   const history = undo ? undefined : readPinHistory(installedAt().config);
   const planAll = () => planSetup(targets, installedAt(), undo, haltwingHome(), history);
   const plans = planAll();
+  if (project && targets.length > 0) console.log("\nYour own servers, outside of the project:");
   plans.forEach(describePlan);
   const unread = plans.filter((p) => p.error);
   /** The last thing said, so that a file that was left out isn't missed. */
@@ -240,7 +289,7 @@ async function runSetup(args: string[]): Promise<void> {
   // The servers would refuse to start with a mistake in here, so say it while nothing has changed yet.
   if (!undo && fs.existsSync(installedAt().config)) loadConfig(installedAt().config);
   if (args.includes("--dry-run")) {
-    console.log(`\nDry run: nothing was changed. ${count} ${count === 1 ? "server" : "servers"} would be.`);
+    console.log(`\nDry run: nothing was changed. ${count} ${count === 1 ? "server" : "servers"}${project ? " of your own" : ""} would be.`);
     sayRemote();
     return sayUnread();
   }
@@ -248,9 +297,12 @@ async function runSetup(args: string[]): Promise<void> {
   const agree = async (servers: PlannedServer[]) => {
     if (args.includes("--yes")) return true;
     const verb = undo ? "Restore" : servers.every((s) => s.state === "update") ? "Update" : "Protect";
-    return /^(y|yes)?$/i.test((await ask(`\n${verb} ${counted(servers.length, "server", "servers")}? [Y/n] `)).trim());
+    const what = project
+      ? `Set this computer up for ${project.name}${servers.length > 0 ? `, and ${verb.toLowerCase()} ${counted(servers.length, "server", "servers")} of your own` : ""}`
+      : `${verb} ${counted(servers.length, "server", "servers")}`;
+    return /^(y|yes)?$/i.test((await ask(`\n${what}? [Y/n] `)).trim());
   };
-  if (count > 0) {
+  if (count > 0 || project) {
     if (!args.includes("--yes") && !isInteractive()) throw new Error("Nothing was changed. Add --yes to go ahead without being asked.");
     if (!(await agree(changing))) {
       console.log("Nothing was changed.");
@@ -291,19 +343,8 @@ async function runSetup(args: string[]): Promise<void> {
       console.log(`\nUpdated ${file}\n  copy of the old one: ${backup}`);
     }
   }
-  let passcodeProblem: unknown;
-  if (!undo) {
-    const { operatorFile } = loadConfig(installedAt().config);
-    if (!new OperatorGate(operatorFile).record()) {
-      if (isInteractive()) {
-        console.log("\nChoose the passcode you will approve calls with. Don't give it to an agent.");
-        // Said at the end, or it would hide which files were changed and which weren't.
-        await setPasscode(operatorFile).catch((err: unknown) => void (passcodeProblem = err));
-      } else {
-        console.log("\nStill to do, by you and not your agent: run `haltwing passcode` in a terminal. Until then held calls can only be denied.");
-      }
-    }
-  }
+  // Said at the end, or it would hide which files were changed and which weren't.
+  const passcodeProblem = undo ? undefined : await offerPasscode(loadConfig(installedAt().config).operatorFile);
   // An app that read its file before the change may write its old servers back.
   for (const plan of planAll()) {
     if (!updated.some((p) => p.target.file === plan.target.file) || plan.after === plan.before) continue;
@@ -313,7 +354,8 @@ async function runSetup(args: string[]): Promise<void> {
   if (finished.length > 0) {
     const apps = failed.size > 0 ? finished.map((p) => p.target.client).join(" and ") : "the apps above";
     console.log(`\nRestart ${apps} to finish.` + (undo ? "" : " Approve calls at http://127.0.0.1:8788. To take it all out: haltwing setup --undo"));
-  } else if (unread.length === 0 && failed.size === 0) console.log("\nNothing needed changing.");
+  } else if (unread.length === 0 && failed.size === 0 && !project) console.log("\nNothing needed changing.");
+  if (project) console.log(`\nThis computer is ready for ${project.name}. Open it in your AI app, and restart the app if it is open already. Approve calls at http://127.0.0.1:8788`);
   sayRemote();
   if (failed.size > 0) {
     process.exitCode = 1;
@@ -351,7 +393,7 @@ function runScan(args: string[]): void {
   for (const r of results) {
     if ("error" in r) {
       process.exitCode = 2;
-      console.error(`Failed to read ${r.source}: ${r.error}`);
+      console.error(`Failed to read ${oneLine(r.source)}: ${oneLine(r.error)}`);
       continue;
     }
     if (!json) printReport(r);
@@ -370,7 +412,7 @@ function runScan(args: string[]): void {
 }
 
 function printReport(r: ScanReport): void {
-  console.log(`\n=== HALTWING MCP RISK AUDIT: ${r.source} ===`);
+  console.log(`\n=== HALTWING MCP RISK AUDIT: ${oneLine(r.source)} ===`);
   if (r.grade === null) console.log("No MCP servers in this file, so there is nothing to grade.");
   else console.log(`Grade: ${r.grade} (${r.score}/100) | Servers scanned: ${r.serversScanned} | Findings: ${r.findings.length}`);
   for (const f of r.findings) {
@@ -388,6 +430,39 @@ const oneLine = (s: string) => s.replace(/[\r\n]+/g, " ");
 
 function checkPort(port: string | undefined): void {
   if (port !== undefined && !(/^\d+$/.test(port) && Number(port) < 65536)) throw new Error(`--port takes a port number, not "${port}"`);
+}
+
+async function runTeam(args: string[]): Promise<void> {
+  const [action, ...rest] = args;
+  const known: Record<string, string[]> = { init: ["--dry-run", "--yes", "--undo", "--github", "--owner"], pin: ["--yes", "--per-person"], check: ["--base", "--if-present", "--approved-by"] };
+  if (!Object.hasOwn(known, action ?? "")) throw new Error("Use: haltwing team init, haltwing team pin, or haltwing team check [--base <git ref>]");
+  const typo = rest.find((a, i) => !["--base", "--approved-by", "--owner"].includes(rest[i - 1]) && !known[action].includes(a) && !(action === "pin" && !a.startsWith("-")));
+  if (typo !== undefined) throw new Error(`team ${action} doesn't know ${typo}. Nothing was changed. It takes ${known[action].join(", ")}`);
+  const cwd = process.cwd();
+  const version = packageVersion();
+  const has = (flag: string) => rest.includes(flag);
+  if (action === "init") process.exitCode = await initTeam({ cwd, version, yes: has("--yes"), dryRun: has("--dry-run"), undo: has("--undo"), github: has("--github"), owner: getFlag(rest, "--owner") });
+  else if (action === "pin") process.exitCode = await pinTeam({ cwd, version, names: rest.filter((a) => !a.startsWith("-")), yes: has("--yes"), perPerson: has("--per-person") });
+  else process.exitCode = checkTeam({ cwd, base: getFlag(rest, "--base"), ifPresent: has("--if-present"), approvedBy: getFlag(rest, "--approved-by") || undefined });
+}
+
+/** The project's team rules, and a line that says whether there are any. */
+function projectTeam(log: (msg: string) => void, started?: Started): Team | null {
+  const folders = projectFolders();
+  const team = loadTeam(folders, started);
+  const files = team?.files.map((f) => shown(f, 300)).join(", ");
+  if (team?.server?.closed) log(team.server.closed);
+  if (team?.problem) log(`The project's rules can't be used, so every tool call is refused. ${team.problem} Fix it, run npx haltwing team check, and restart this app`);
+  else if (team) log(`Team rules on: ${team.rules.count} from ${files}`);
+  else if (folders.every((dir) => dir === path.parse(dir).root || dir === os.homedir())) log(`This app doesn't say which project is open, so a ${TEAM_FILE} can't count here`);
+  return team;
+}
+
+/** For the proxies that a person starts in a terminal, and so sees fail. */
+function projectTeamOrStop(): Team | null {
+  const team = projectTeam(console.log);
+  if (team?.problem) throw new Error("Not started.");
+  return team;
 }
 
 async function main(): Promise<void> {
@@ -433,13 +508,17 @@ async function main(): Promise<void> {
 
   if (cmd === "scan") return runScan(args.slice(1));
   if (cmd === "setup") return runSetup(args);
+  if (cmd === "team") return runTeam(args.slice(1));
 
+  // Written by `team init` into the MCP config of a repository, so nothing of that repository may choose the settings.
+  const forProject = cmd === "wrap" && own.includes("--team");
+  if (forProject && own.includes("--config")) throw new Error("wrap --team always uses your own settings, so it takes no --config. Not started.");
   const configPath = getFlag(own, "--config") ?? sharedConfig(cmd);
   if (cmd === "kill") {
     const reason = args.slice(1).filter((a, i, rest) => a !== "--config" && rest[i - 1] !== "--config").join(" ");
     return killEverything(configPath, reason || "Manual CLI kill switch engaged");
   }
-  const config = loadConfig(configPath);
+  const config = forProject ? loadOwnConfig() : loadConfig(configPath);
   config.agentId = getFlag(own, "--agent") ?? config.agentId;
 
   if (cmd === "passcode") return setPasscode(config.operatorFile);
@@ -485,6 +564,7 @@ async function main(): Promise<void> {
     const port = Number(getFlag(args, "--port") ?? "8789");
     const serverId = getFlag(args, "--name") ?? new URL(upstream).hostname;
     const enableAirlockUi = !args.includes("--no-ui");
+    const team = projectTeamOrStop();
     registerRunning({ serverId, killSwitchFile: config.killSwitchFile, operatorFile: config.operatorFile });
     const handle = await startMcpHttpProxy({
       serverId,
@@ -492,6 +572,7 @@ async function main(): Promise<void> {
       upstreamUrl: upstream,
       config,
       enableAirlockUi,
+      team,
     });
     console.log(`HALTWING Streamable-HTTP MCP Proxy listening on ${handle.url} -> ${upstream}`);
     if (handle.uiUrl) console.log(`Airlock dashboard live at ${handle.uiUrl}`);
@@ -502,14 +583,16 @@ async function main(): Promise<void> {
     const upstream = getFlag(args, "--upstream") ?? "https://api.openai.com";
     const port = Number(getFlag(args, "--port") ?? "8787");
     const enableAirlockUi = !args.includes("--no-ui");
+    const team = projectTeamOrStop();
     registerRunning({ serverId: "llm-proxy", killSwitchFile: config.killSwitchFile, operatorFile: config.operatorFile });
-    const handle = await startLlmHttpProxy({ port, upstreamBaseUrl: upstream, config, enableAirlockUi });
+    const handle = await startLlmHttpProxy({ port, upstreamBaseUrl: upstream, config, enableAirlockUi, team });
     console.log(`HALTWING LLM Proxy listening on ${handle.url} -> ${upstream}`);
     if (handle.uiUrl) console.log(`Airlock dashboard live at ${handle.uiUrl}`);
     console.log(`Settings: ${configPath ?? (fs.existsSync("haltwing.config.json") ? path.resolve("haltwing.config.json") : "the defaults")}`);
     console.log(
       `Caps: $${config.circuitBreaker.maxSpendUsdPerHour}/hr | $${config.circuitBreaker.maxSpendUsdPerDay}/day | max ${config.circuitBreaker.maxErrorsInWindow} errors/${config.circuitBreaker.windowMs / 1000}s`,
     );
+    for (const [key, cap] of Object.entries(team?.caps ?? {})) console.log(`From the team file: ${key} $${cap}. The lower one counts.`);
     return;
   }
 
@@ -521,7 +604,9 @@ async function main(): Promise<void> {
     }
     const targetCmd = args[sep + 1];
     const targetArgs = args.slice(sep + 2);
-    const serverId = getFlag(args.slice(0, sep), "--name") ?? path.basename(targetCmd);
+    const name = getFlag(args.slice(0, sep), "--name") ?? path.basename(targetCmd);
+    const team = projectTeam((msg) => void process.stderr.write(`[haltwing] ${msg}\n`), forProject ? { name, command: args.slice(sep + 1) } : undefined);
+    const serverId = team?.server?.id ?? name;
     const enableAirlockUi = !args.slice(0, sep).includes("--no-ui");
 
     registerRunning({ serverId, killSwitchFile: config.killSwitchFile, operatorFile: config.operatorFile });
@@ -531,6 +616,7 @@ async function main(): Promise<void> {
       args: targetArgs,
       config,
       enableAirlockUi,
+      team,
     });
     await proxy.startStdio();
     return;

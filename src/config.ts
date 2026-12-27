@@ -78,12 +78,13 @@ export const DEFAULT_CONFIG: HaltwingConfig = {
   killSwitchFile: path.resolve(process.cwd(), "HALTWING_KILLSWITCH"),
   operatorFile: path.join(haltwingHome(), "operator.json"),
   airlockPort: 8788,
-  approvalTimeoutMs: 60_000,
+  approvalTimeoutMs: 110_000,
   slackWebhookUrl: process.env.HALTWING_SLACK_WEBHOOK ?? "",
   slackSigningSecret: process.env.HALTWING_SLACK_SIGNING_SECRET ?? "",
   telegramBotToken: process.env.HALTWING_TELEGRAM_BOT_TOKEN ?? "",
   telegramChatId: process.env.HALTWING_TELEGRAM_CHAT_ID ?? "",
   controlPlaneWebhookUrl: process.env.HALTWING_WEBHOOK_URL ?? "",
+  developerName: "",
   circuitBreaker: {
     maxSpendUsdPerHour: 10.0,
     maxSpendUsdPerDay: 50.0,
@@ -194,6 +195,7 @@ function configProblems(config: HaltwingConfig): string[] {
   for (const key of ["workspace", "agentId", "lockfilePath", "auditLogPath", "killSwitchFile", "operatorFile"] as const) {
     need(isText(config[key]), `${key} must be text`);
   }
+  need(typeof config.developerName === "string" && config.developerName.length <= 60, "developerName must be text of up to 60 characters");
   need(Number.isInteger(config.airlockPort) && config.airlockPort >= 0 && config.airlockPort < 65536, "airlockPort must be a port number");
   const { approvalTimeoutMs } = config;
   // Node turns a longer timer into an instant one.

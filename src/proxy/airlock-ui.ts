@@ -10,6 +10,7 @@ import { approvalMessage, type OperatorGate } from "../shields/operator.js";
 import { proxiesElsewhere, proxiesWithOtherPasscode, stillOtherPasscode, userKillFile } from "../shields/running.js";
 import type { AuditEntry, PendingApproval } from "../types.js";
 import { closeServer, isAllowedOrigin, isLocalHost, listenOnFreePort, sendJson, takeOverPort } from "./local-http.js";
+import type { Team } from "../team/rules.js";
 import { DEADLINE_HEADER, NO_REPLY, PEER_HEADER, type PeerRegistry } from "./peers.js";
 
 export interface AirlockServerHandle {
@@ -129,6 +130,7 @@ const DASHBOARD_HTML = `<!doctype html>
   .counts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-top: 28px; border-top: 1px solid rgb(255 255 255 / 0.08); padding-top: 20px; }
   .counts > div { display: flex; flex-direction: column; justify-content: space-between; }
   .counts dd { margin-top: 4px; font-size: 24px; letter-spacing: -0.035em; line-height: 1.08; }
+  #team { margin-top: 16px; }
 
   #pending { min-width: 0; }
   .empty { border-radius: 18px; background: var(--panel); padding: 24px; color: var(--muted); }
@@ -140,11 +142,6 @@ const DASHBOARD_HTML = `<!doctype html>
   .approval-card + .approval-card { margin-top: 16px; }
   .approval-card.danger { border-color: rgb(239 68 68 / 0.5); }
   .approval-card.routine { border-color: rgb(16 185 129 / 0.5); }
-  .approval-card.done { border-color: rgb(255 255 255 / 0.1); }
-  .approval-card.stopped { border-color: var(--red); }
-  /* Both are in the same place, so the card keeps its height when one takes over from the other. */
-  .top, .act { display: grid; }
-  .top > *, .act > * { grid-area: 1 / 1; min-width: 0; }
   .now { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 24px; align-items: start; }
   .verdict { display: inline-block; border-radius: 6px; background: var(--red); color: var(--bg); padding: 4px 10px; font-size: 14px; line-height: 20px; font-weight: 700; letter-spacing: 0.025em; }
   .check .verdict { background: var(--amber); }
@@ -155,11 +152,6 @@ const DASHBOARD_HTML = `<!doctype html>
   .clock { text-align: right; font-size: 14px; line-height: 1.3; color: var(--muted); }
   .clock b { display: block; color: var(--text); font-size: 52px; line-height: 1; font-weight: 600; letter-spacing: -0.04em; font-variant-numeric: tabular-nums; margin-bottom: 4px; }
   .clock.soon b { color: var(--red); }
-  .end { display: none; align-self: center; }
-  .end b { display: block; color: var(--red); font-size: 56px; line-height: 1; font-weight: 700; letter-spacing: -0.025em; }
-  .end p { margin-top: 8px; font-size: 18px; font-weight: 600; line-height: 1.38; }
-  .stopped .end { display: block; }
-  .stopped .now, .done .clock { visibility: hidden; }
   .facts { display: grid; grid-template-columns: 136px 1fr; gap: 6px 16px; margin-top: 16px; font-size: 14px; line-height: 1.43; }
   .facts dt { color: var(--muted); }
   .call { margin-top: 16px; border-top: 1px solid rgb(255 255 255 / 0.08); padding-top: 16px; }
@@ -176,17 +168,48 @@ const DASHBOARD_HTML = `<!doctype html>
   .whole-btn { margin-top: 12px; min-height: 34px; padding: 0 16px; }
   .act { margin-top: 16px; }
   .buttons { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
-  .outcome { pointer-events: none; min-height: 40px; display: flex; align-items: center; align-self: start; font-weight: 600; color: var(--red); }
-  .outcome.ok { color: var(--green); }
-  .done .buttons, .done .whole-btn { visibility: hidden; }
-  .approval-card:not(.done) .outcome { display: none; }
-  .done .facts, .done .call, .done .now { opacity: 0.6; }
   .hint { margin-top: 12px; font-size: 14px; line-height: 1.45; color: var(--muted); }
   .hint.warn { color: var(--amber); font-weight: 600; }
   .drain { position: absolute; inset: auto 0 0; height: 3px; background: var(--line); }
   .drain > div { height: 100%; background: var(--amber); transform-origin: left; animation: drain linear both; }
-  .done .drain { display: none; }
   @keyframes drain { to { transform: scaleX(0); } }
+
+  /* What became of the call covers the whole card, starting from the button that was pressed. */
+  .result {
+    position: absolute; inset: 0; z-index: 1; display: grid; place-content: center; justify-items: center; gap: 14px;
+    padding: 24px; text-align: center; background: var(--tint); color: var(--tone); visibility: hidden;
+  }
+  .settled > .result { visibility: visible; }
+  .result svg { width: 56px; height: 56px; }
+  .result b { font-size: 48px; line-height: 1; letter-spacing: -0.04em; text-wrap: balance; }
+  .result p { max-width: 30ch; color: var(--text); font-size: 18px; line-height: 1.4; font-weight: 500; text-wrap: balance; }
+  .result p + p { max-width: 40ch; color: var(--muted); font-size: 14px; font-weight: 400; }
+  .approval-card.settled { border-color: var(--tone); }
+  .approved { --tone: var(--green); --tint: #0a1a15; }
+  .denied { --tone: var(--red); --tint: #1c0e10; }
+  .killed-one { --tone: var(--red); --tint: var(--red); }
+  .killed-one > .result, .killed-one > .result p { color: var(--bg); }
+  .timed_out, .gone { --tone: var(--muted); --tint: #141418; }
+  /* Deny closes like a gate: two halves that meet in the middle. */
+  .gate { position: absolute; inset: 0; z-index: 1; visibility: hidden; }
+  .denied.settled > .gate { visibility: visible; }
+  .denied.settled > .result { background: none; }
+  .gate i { position: absolute; left: 0; right: 0; height: 50%; background: var(--tint); }
+  .gate i:first-child { top: 0; }
+  .gate i:last-child { bottom: 0; }
+  .settled .drain { display: none; }
+  .busy .buttons .btn:disabled { opacity: 0.25; }
+  .busy .buttons .btn.picked { opacity: 1; }
+
+  /* Between the pointer and the buttons of the next card, until the pointer is gone. */
+  .left { display: grid; place-content: center; height: 44px; margin-bottom: 16px; border: 1px dashed var(--line-strong); border-radius: 18px; color: var(--dim); font-size: 14px; }
+  .missed { color: var(--text); }
+  .missed b { display: block; font-size: 20px; letter-spacing: -0.025em; line-height: 1.38; }
+  .missed .btn { margin-top: 16px; }
+  /* The card on its way to the audit trail. */
+  .flyer { position: fixed; z-index: 3; pointer-events: none; overflow: hidden; border-radius: 18px; background: var(--tint); box-shadow: inset 0 0 0 1px var(--tone), 0 24px 48px -16px rgb(0 0 0 / 0.7); }
+  .flyer .result { visibility: visible; right: auto; background: var(--tint); }
+  .flyer .log-row { position: absolute; bottom: 0; left: 0; background: var(--raised); }
 
   .log { margin-top: 64px; }
   .log > h2 { font-size: 30px; }
@@ -226,8 +249,6 @@ const DASHBOARD_HTML = `<!doctype html>
     header .btn { padding: 0 13px; font-size: 13px; }
     header .actions { gap: 6px; }
     .pill { gap: 6px; font-size: 13px; }
-    /* The buttons take two rows here, and what became of the call fills their place. */
-    .outcome { align-self: stretch; margin-bottom: 32px; justify-content: center; border-radius: 10px; background: var(--bg); font-size: 18px; }
     main.shell { padding-block: 24px 72px; }
     .lockbox h2 { font-size: 18px; }
     #waiting { font-size: 30px; }
@@ -236,7 +257,7 @@ const DASHBOARD_HTML = `<!doctype html>
     .now { gap: 0 12px; }
     .now > .does, .now > .more { grid-column: 1 / -1; }
     .clock b { font-size: 44px; margin-bottom: 2px; }
-    .end b { font-size: 48px; }
+    .result b { font-size: 38px; }
     .facts { grid-template-columns: 1fr; gap: 0; }
     .facts dd { margin-bottom: 8px; }
     .buttons { grid-template-columns: 1fr 1fr; }
@@ -317,10 +338,11 @@ const DASHBOARD_HTML = `<!doctype html>
           <div><dt class="small muted">Blocked calls</dt><dd id="cnt-block">0</dd></div>
           <div><dt class="small muted">Errors, last 60s</dt><dd id="cnt-error">0</dd></div>
         </dl>
+        <p id="team" class="small muted" hidden></p>
       </section>
     </aside>
   </div>
-  <section class="log" aria-labelledby="log">
+  <section id="trail" class="log" aria-labelledby="log">
     <h2 id="log">Audit trail</h2>
     <p class="small muted"><span id="log-about">Every decision gets logged here. Nothing yet.</span> To check the whole log, run <code>npx haltwing verify-audit</code></p>
     <div id="audit"></div>
@@ -331,10 +353,12 @@ const DASHBOARD_HTML = `<!doctype html>
 // a double-click, or a click on a card that just slid up, would decide a call nobody looked at.
 // The kill switch is different: stopping everything a second too early or twice does no harm.
 const STILL_MS = 800;
-const KEEP_DONE_MS = 3000;
-// Long enough to read that it was stopped.
-const KEEP_STOPPED_MS = 12000;
-const KEEP_DONE_MAX_MS = 30000;
+// Longer for a button that came to a pointer that didn't move, instead of the pointer to the button.
+const UNDER_MS = 2000;
+// Someone who just came to this window may still be typing for the one before it.
+const KEYS_AFTER_MS = 1500;
+// How long a result can be read before it moves into the audit trail, where it stays.
+const SHOW_MS = { approved: 1500, denied: 2400, killed: 2400, timed_out: 4000, gone: 3000 };
 
 let operator = null;
 let signKey = null;
@@ -356,8 +380,21 @@ let asked = 0;
 let ignoreUpTo = 0;
 let pointerOnCards = false;
 let countedAt = -Infinity;
+let latestAudit = [];
+let missed = [];
+let emptyShows = '';
+let pointer = null;
+let pressedAt = null;
+let focusedAt = performance.now();
+// Since when the button that the keyboard is on has had its ring.
+let ringAt = -Infinity;
+// Movement that starts once the page has changed.
+let later = [];
 const cards = new Map();
 const movedAt = new Map();
+// Buttons that came to lie under the pointer, and where it was.
+const under = new Map();
+const unheard = new Set();
 
 const $ = (id) => document.getElementById(id);
 const bytes = (b64) => Uint8Array.from(atob(b64), c => c.charCodeAt(0));
@@ -377,15 +414,51 @@ function change(edit) {
   const before = places();
   edit();
   const now = performance.now();
+  const start = later;
+  later = [];
   for (const [button, place] of places()) {
     if (before.get(button) === place) continue;
     movedAt.set(button, now);
+    const box = button.getBoundingClientRect();
+    if (pointer && pointer.x >= box.left && pointer.x <= box.right && pointer.y >= box.top && pointer.y <= box.bottom) under.set(button, pointer);
+    else under.delete(button);
     button.classList.add('moving');
-    setTimeout(() => {
-      if (performance.now() - movedAt.get(button) >= STILL_MS - 20) button.classList.remove('moving');
-    }, STILL_MS);
+    for (const ms of [STILL_MS, UNDER_MS]) setTimeout(() => { if (!tooSoon(button, 20)) button.classList.remove('moving'); }, ms);
+  }
+  // Only now, so that nothing on its way is mistaken for a button in a new place.
+  for (const move of start) move();
+}
+
+function tooSoon(button, early = 0) {
+  return performance.now() - (movedAt.get(button) ?? -Infinity) < (under.has(button) ? UNDER_MS : STILL_MS) - early;
+}
+
+function pointerAt(event) {
+  pointer = { x: event.clientX, y: event.clientY };
+  for (const [button, was] of under) {
+    if (Math.hypot(was.x - pointer.x, was.y - pointer.y) < 6) continue;
+    under.delete(button);
+    if (!tooSoon(button)) button.classList.remove('moving');
   }
 }
+document.addEventListener('pointermove', pointerAt, true);
+document.addEventListener('pointerdown', pointerAt, true);
+
+document.addEventListener('focusin', () => { ringAt = performance.now(); });
+
+// Tab, Enter and Space are what can press a button. Everything else, and typing the passcode, works at once.
+addEventListener('focus', () => { focusedAt = performance.now(); });
+document.addEventListener('keydown', (event) => {
+  if (!['Tab', 'Enter', ' '].includes(event.key) || event.metaKey || event.ctrlKey || event.altKey) return;
+  const early = performance.now() - focusedAt < KEYS_AFTER_MS && !event.target.closest('input');
+  // A key that is held down since then doesn't start to count either.
+  if (!early && !(event.repeat && unheard.has(event.key))) return void unheard.delete(event.key);
+  unheard.add(event.key);
+  event.preventDefault();
+}, true);
+document.addEventListener('keyup', (event) => {
+  if (unheard.delete(event.key)) event.preventDefault();
+}, true);
 
 /**
  * The browser numbers clicks that follow each other fast, and only one of them may count. It has to be one
@@ -399,8 +472,12 @@ document.addEventListener('click', (event) => {
   const button = event.target.closest('button');
   if (!button) return;
   const again = now - countedAt < event.detail * 1000;
-  const tooSoon = now - (movedAt.get(button) ?? -Infinity) < STILL_MS;
-  if (button !== $('kill-btn') && (again || tooSoon)) {
+  // A press with the keyboard has no number. It can only be on the button with the ring around it.
+  if (!event.detail) under.delete(button);
+  pressedAt = event.detail ? { x: event.clientX, y: event.clientY } : null;
+  // Tab gets to the kill switch first, so Enter right after it would stop everything before anyone saw the ring.
+  const unseen = button === $('kill-btn') && !event.detail && now - ringAt < STILL_MS;
+  if (unseen || (button !== $('kill-btn') && (again || tooSoon(button)))) {
     event.preventDefault();
     event.stopPropagation();
   } else if (!again) {
@@ -481,10 +558,12 @@ async function post(path, body, failed) {
 
 /** The card is passed in, not looked up by place, so a click can only decide the call it shows. */
 async function decide(card, decision) {
-  if (card.busy || card.result) return;
+  if (card.busy || card.doneAt) return;
   const a = card.approval;
   const body = { decision };
   card.busy = true;
+  card.picked = decision;
+  card.pressed = pressedAt;
   change(() => renderCard(card));
   try {
     if (decision === 'approved') {
@@ -560,7 +639,6 @@ function put(node, key, value) {
   if (node[key] !== value) node[key] = value;
 }
 
-const RESULTS = { approved: 'Approved once', denied: 'Denied', killed: 'Agent killed', timed_out: 'Refused, because nobody answered' };
 const GONE = 'No longer waiting';
 
 const LOOKS = { 'LOOKS DANGEROUS': 'danger', 'CHECK FIRST': 'check', 'LOOKS ROUTINE': 'routine' };
@@ -587,7 +665,7 @@ function factsNode(h) {
 }
 
 function addCard(a) {
-  const card = { approval: a, busy: false, result: '', stopped: '', doneAt: 0 };
+  const card = { approval: a, busy: false, picked: '', pressed: null, settled: null, stopped: '', doneAt: 0, kind: '' };
   const button = (label, className, decision) => {
     const node = el('button', 'btn ' + className, label);
     node.onclick = () => decide(card, decision);
@@ -603,11 +681,14 @@ function addCard(a) {
   card.more.hidden = !/ Fingerprint: [0-9a-f]{16}$/.test(a.redactedArgs);
   card.more.onclick = () => showWhole(card);
   card.text = el('pre', '', a.redactedArgs);
-  card.outcome = el('p', 'outcome', '');
   card.hint = el('p', 'hint', '');
   card.time = el('b', '', '');
   card.clock = el('div', 'clock', '', card.time, 'left to answer');
-  card.sentence = el('p', '', '');
+  card.mark = el('span', '', '');
+  card.words = [el('b', '', ''), el('p', '', ''), el('p', '', '')];
+  card.panel = el('div', 'result', '', card.mark, ...card.words);
+  card.panel.setAttribute('role', 'status');
+  card.gate = el('div', 'gate', '', el('i', '', ''), el('i', '', ''));
   const severity = String(a.severity);
   const help = helpOf(a);
   card.look = 'approval-card' + (help ? ' ' + LOOKS[help.verdict] : '');
@@ -618,24 +699,22 @@ function addCard(a) {
   drain.style.animationDuration = Math.max(0, to - from) + 'ms';
   drain.style.animationDelay = Math.min(0, from - Date.now()) + 'ms';
   card.node = el('div', card.look, '',
-    el('div', 'top', '',
-      el('div', 'now' + (help ? '' : ' plain'), '',
-        help ? el('div', '', '', el('span', 'verdict', help.verdict)) : who,
-        card.clock,
-        ...(help ? [el('p', 'does', '', ...withNames(help.does))] : []),
-        ...(help && help.more ? [el('p', 'more', help.more)] : [])),
-      el('div', 'end', '', el('b', '', 'STOPPED'), card.sentence)),
+    el('div', 'now' + (help ? '' : ' plain'), '',
+      help ? el('div', '', '', el('span', 'verdict', help.verdict)) : who,
+      card.clock,
+      ...(help ? [el('p', 'does', '', ...withNames(help.does))] : []),
+      ...(help && help.more ? [el('p', 'more', help.more)] : [])),
     ...(help ? [factsNode(help)] : []),
     el('div', 'call', '',
       el('div', 'call-head', '', ...(help ? [who] : []), el('span', 'sev sev-' + severity, severity.charAt(0).toUpperCase() + severity.slice(1))),
       el('p', 'small muted', a.ruleDescription + '. Server: ' + a.serverId + '. Call: ' + a.id),
       card.text, card.more),
-    el('div', 'act', '',
-      el('div', '', '', el('div', 'buttons', '', card.unlock, card.approve, card.deny, card.kill), card.hint), card.outcome),
-    el('div', 'drain', '', drain));
+    el('div', 'act', '', el('div', 'buttons', '', card.unlock, card.approve, card.deny, card.kill), card.hint),
+    el('div', 'drain', '', drain), card.gate, card.panel);
   cards.set(a.id, card);
   // Always at the end, whatever its date, because the ones above may be under someone's pointer.
   $('pending').append(card.node);
+  later.push(() => enter(card));
 }
 
 /** "0:47", or "" if a proxy of another version doesn't say until when. */
@@ -649,65 +728,296 @@ function timeLeft(a) {
 
 /** Only says that a call was stopped if the proxy that held it says so. */
 function finish(card, settled) {
-  card.result = RESULTS[settled?.status] || GONE;
+  card.settled = settled || null;
   card.stopped = typeof settled?.stopped === 'string' ? shown(settled.stopped) : '';
   card.doneAt = performance.now();
 }
 
+/** ".killed" is the banner at the top. */
+const cardKind = (card) => card.kind === 'killed' ? 'killed-one' : card.kind;
+const cardClass = (card) => card.look + (card.busy ? ' busy' : '') + (card.kind ? ' settled ' + cardKind(card) : '');
+
 function renderCard(card) {
-  const over = card.busy || Boolean(card.result);
+  const over = card.busy || Boolean(card.doneAt);
   const killed = Boolean(stats && stats.killed);
   const hangs = silent.includes(card.approval.serverId);
   const left = timeLeft(card.approval);
-  put(card.node, 'className', card.look + (card.result ? ' done' : '') + (card.stopped ? ' stopped' : ''));
-  put(card.sentence, 'textContent', card.stopped);
-  put(card.outcome, 'textContent', card.result);
-  put(card.outcome, 'className', 'outcome' + (card.result === RESULTS.approved ? ' ok' : ''));
+  put(card.node, 'className', cardClass(card));
+  for (const [decision, button] of [['approved', card.approve], ['denied', card.deny], ['killed', card.kill]]) button.classList.toggle('picked', card.picked === decision);
   put(card.time, 'textContent', left);
   put(card.clock, 'hidden', !left);
   put(card.clock, 'className', 'clock' + (/^0:(0\\d|1[0-5])$/.test(left) ? ' soon' : ''));
-  put(card.hint, 'className', 'hint' + (hangs && !card.result ? ' warn' : ''));
+  put(card.hint, 'className', 'hint' + (hangs ? ' warn' : ''));
   put(card.hint, 'textContent',
-    card.result ? 'This card goes away by itself.'
-    : hangs ? "Its proxy isn't answering."
+    hangs ? "Its proxy isn't answering."
     : killed ? 'The kill switch is on. Reset it if you want to approve this call.'
     : !operator ? 'Set a passcode first if you want to approve this call.'
     : "If nobody answers, it's refused automatically.");
-  put(card.unlock, 'hidden', Boolean(card.result) || Boolean(signKey) || killed || !operator);
+  put(card.unlock, 'hidden', Boolean(signKey) || killed || !operator);
   put(card.approve, 'hidden', !card.unlock.hidden);
   put(card.approve, 'disabled', over || !signKey || !stats || killed);
+  put(card.unlock, 'disabled', over);
   put(card.deny, 'disabled', over);
   put(card.kill, 'disabled', over);
+  put(card.more, 'disabled', Boolean(card.doneAt));
+  if (card.kind) writeResult(card);
+  else if (card.doneAt) showResult(card);
 }
 
-/** A decided card stays where it is, so that nothing moves up under the pointer. */
 function renderCards(pending, history) {
   const waiting = new Set(pending.map(a => a.id));
   for (const a of pending) {
     const card = cards.get(a.id);
     if (!card) addCard(a);
-    else if (card.result === GONE) card.result = ''; // Its proxy was just slow to answer.
+    else if (card.doneAt && !card.settled) {
+      // Its proxy was just slow to answer.
+      card.doneAt = 0;
+      card.kind = '';
+    }
   }
   const now = performance.now();
+  const leaving = [];
   for (const [id, card] of cards) {
     const settled = history.find(a => a.id === id);
     // A proxy that hangs still holds its calls, so nothing is known to be over yet.
     const unknown = !settled && silent.includes(card.approval.serverId);
-    if (!waiting.has(id) && !card.result && !card.busy && !unknown) finish(card, settled);
-    const age = card.result ? now - card.doneAt : 0;
-    if (!waiting.has(id) && card.result && age > (pointerOnCards ? KEEP_DONE_MAX_MS : card.stopped ? KEEP_STOPPED_MS : KEEP_DONE_MS)) {
-      card.node.remove();
-      cards.delete(id);
-      for (const button of [card.unlock, card.approve, card.deny, card.kill, card.more]) movedAt.delete(button);
-    } else {
-      renderCard(card);
-    }
+    if (!waiting.has(id) && !card.doneAt && !card.busy && !unknown) finish(card, settled);
+    if (!waiting.has(id) && card.kind && now - card.doneAt > SHOW_MS[card.kind]) leaving.push(card);
+    else renderCard(card);
   }
+  if (leaving.length) land(leaving);
   put($('no-pending'), 'hidden', cards.size > 0);
-  put($('no-pending'), 'textContent', stats.killed
-    ? 'The kill switch is on, so every call is refused.'
-    : 'Calls that match an approval rule will stop here until you decide.');
+  renderEmpty();
   put($('waiting'), 'textContent', !pending.length ? 'Nothing waiting' : pending.length + (pending.length === 1 ? ' call' : ' calls') + ' waiting for you');
+}
+
+const EASE_OUT = 'cubic-bezier(0.23, 1, 0.32, 1)';
+const EASE_MOVE = 'cubic-bezier(0.77, 0, 0.175, 1)';
+const LAND_MS = 380;
+
+/** For people who asked their computer for less motion, things only fade. */
+const calm = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+function play(node, frames, ms, easing = EASE_OUT, delay = 0) {
+  return node.animate(frames, { duration: ms, delay, easing, fill: 'backwards' });
+}
+
+const MARKS = {
+  approved: 'm12 29 11 11 21-24', denied: 'M14 28h28', killed: 'M17 17h22v22H17z', timed_out: 'M28 14v15l9 6', gone: 'M14 28h28',
+};
+
+function markNode(kind) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 56 56');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.innerHTML = '<g fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><circle cx="28" cy="28" r="25" opacity="0.35" /><path pathLength="1" d="' + MARKS[kind] + '" /></g>';
+  return svg;
+}
+
+/** Seen from the corner of an eye, once. Then the card is still, so that it can be read. */
+function enter({ node }) {
+  if (calm()) return void play(node, [{ opacity: 0 }, { opacity: 1 }], 180, 'ease');
+  play(node, [{ opacity: 0, transform: 'translateY(14px) scale(0.985)' }, { opacity: 1, transform: 'none' }], 280);
+  const ring = (alpha, width) => ({ outline: '2px solid rgb(245 158 11 / ' + alpha + ')', outlineOffset: width + 'px' });
+  for (const delay of [220, 900]) play(node, [ring(0.9, 0), ring(0, 14)], 620, EASE_OUT, delay);
+}
+
+/**
+ * The proxy checks once more after an approval, and only then writes that the call was allowed. What the server
+ * did with it isn't known, so the page doesn't say that it ran.
+ */
+function letThrough({ approval: a }) {
+  const decided = latestAudit.find(e => e.event === 'APPROVAL_DECIDED' && e.details.approvalId === a.id);
+  return Boolean(decided) && latestAudit.some(e => e.event === 'TOOL_ALLOWED' && e.seq > decided.seq
+    && e.agentId === a.agentId && e.details.serverId === a.serverId && e.details.toolName === a.toolName);
+}
+
+/** The title and up to two sentences. */
+function resultWords(card) {
+  const a = card.approval;
+  const { status, decidedBy } = card.settled || {};
+  const by = person(decidedBy);
+  const who = !decidedBy || by === 'You' ? '' : ' by ' + by;
+  const target = helpOf(a) && typeof a.help.target === 'string' && a.help.target || 'The ' + a.toolName + ' call';
+  if (decidedBy === 'system:client-gone') return ['The app stopped waiting', card.stopped];
+  if (decidedBy === 'system:proxy-stopped') return ['Haltwing was closed', card.stopped];
+  switch (status) {
+    case 'approved':
+      return ['Approved' + who, letThrough(card) ? target + ' was let through to ' + a.serverId + '.' : 'It counts for this one call only.', 'The next call like this one will wait for you again.'];
+    case 'denied': return ['Denied' + who, card.stopped];
+    case 'killed': return ['All agents stopped', card.stopped, 'They stay stopped until you reset the kill switch.'];
+    case 'timed_out': return ['Nobody answered', 'So it was refused. ' + card.stopped];
+  }
+  return [GONE];
+}
+
+function writeResult(card) {
+  const words = resultWords(card);
+  card.words.forEach((node, i) => put(node, 'textContent', shown(words[i] || '')));
+}
+
+/** The card turns into its result. Each ending has a move of its own. */
+function showResult(card) {
+  const { panel, gate, words } = card;
+  const { status, decidedBy } = card.settled || {};
+  const kind = card.kind = SHOW_MS[status] && !/^system:(client-gone|proxy-stopped)$/.test(decidedBy) ? status : 'gone';
+  const mark = markNode(kind);
+  card.mark.replaceWith(mark);
+  card.mark = mark;
+  writeResult(card);
+  put(card.node, 'className', cardClass(card));
+  const box = card.node.getBoundingClientRect();
+  if (!box.width) return;
+  // In the middle of what can be seen of a card that is higher than the screen.
+  const above = Math.max(0, document.querySelector('header').getBoundingClientRect().bottom - box.top);
+  const below = Math.max(0, box.bottom - innerHeight);
+  if (box.height - above - below > 220) {
+    panel.style.paddingTop = 24 + above + 'px';
+    panel.style.paddingBottom = 24 + below + 'px';
+  }
+  if (calm()) {
+    for (const node of [panel, gate]) play(node, [{ opacity: 0 }, { opacity: 1 }], 160, 'ease');
+    return;
+  }
+  let wait = 90;
+  if (kind === 'denied') {
+    const [up, down] = gate.children;
+    play(up, [{ transform: 'translateY(-101%)' }, { transform: 'none' }], 240);
+    play(down, [{ transform: 'translateY(101%)' }, { transform: 'none' }], 240);
+    play(mark, [{ opacity: 0 }, { opacity: 1 }], 160, 'ease', 150);
+    wait = 150;
+  } else if (kind === 'approved' || kind === 'killed') {
+    const x = card.pressed ? card.pressed.x - box.left : box.width / 2;
+    const y = card.pressed ? card.pressed.y - box.top : box.height / 2;
+    const far = Math.ceil(Math.hypot(Math.max(x, box.width - x), Math.max(y, box.height - y)));
+    const circle = (size) => ({ clipPath: 'circle(' + size + 'px at ' + x + 'px ' + y + 'px)' });
+    play(panel, [circle(0), circle(far)], kind === 'killed' ? 220 : 320);
+    const line = mark.querySelector('path');
+    line.setAttribute('stroke-dasharray', '1');
+    play(line, [{ strokeDashoffset: 1 }, { strokeDashoffset: 0 }], 260, EASE_OUT, 120);
+  } else {
+    play(panel, [{ opacity: 0 }, { opacity: 1 }], 280, 'ease');
+  }
+  words.forEach((word, i) => play(word, [{ opacity: 0, transform: 'translateY(8px)' }, { opacity: 1, transform: 'none' }], 220, EASE_OUT, wait + i * 40));
+}
+
+/** Remembers where things are, and slides them from there after the page changed. A click always lands where they really are. */
+function slide() {
+  const nodes = [$('no-pending'), $('trail'), ...[...cards.values()].map(c => c.node)];
+  const before = new Map(nodes.filter(n => n.offsetWidth).map(n => [n, n.getBoundingClientRect().top]));
+  return () => {
+    if (calm()) return;
+    for (const [node, top] of before) {
+      const by = node.isConnected && node.offsetWidth ? top - node.getBoundingClientRect().top : 0;
+      if (Math.abs(by) > 1) play(node, [{ transform: 'translateY(' + by + 'px)' }, { transform: 'none' }], LAND_MS, EASE_MOVE);
+    }
+  };
+}
+
+/** Results that were up long enough leave the list, and each lands as its own row in the audit trail. */
+function land(leaving) {
+  const slideRest = slide();
+  const oldRows = [...rows.values()];
+  const from = leaving.map(card => card.node.getBoundingClientRect());
+  for (const card of leaving) {
+    if (card.kind === 'timed_out') missed.push(card.stopped);
+    const list = [...cards.values()];
+    const next = list.slice(list.indexOf(card) + 1).some(c => !c.kind);
+    cards.delete(card.approval.id);
+    // The next card moves up at once, but a strip stays in between, so that none of its buttons gets under the pointer.
+    if (next && pointerOnCards) card.node.replaceWith(el('div', 'left', 'Moved to the audit trail'));
+    else card.node.remove();
+    for (const button of [card.unlock, card.approve, card.deny, card.kill, card.more]) movedAt.delete(button);
+  }
+  later.push(() => {
+    fitStrips();
+    const trips = leaving.map((card, i) => {
+      const entry = latestAudit.find(e => e.event === 'APPROVAL_DECIDED' && e.details.approvalId === card.approval.id);
+      const row = entry && rows.get(entry.hash);
+      // Measured where it will be, before anything starts to slide.
+      return row && { card, row, from: from[i], to: row.getBoundingClientRect() };
+    }).filter(Boolean);
+    slideRest();
+    const still = calm() || document.hidden;
+    for (const trip of trips) {
+      const glow = () => play(trip.row, [{ backgroundColor: 'rgb(255 255 255 / 0.14)' }, { backgroundColor: 'transparent' }], 1200, 'ease');
+      if (still || !trip.from.width) glow();
+      else fly(trip).then(glow);
+    }
+    if (still) return;
+    // The rows that were there make room.
+    const added = [...rows.values()].filter(row => !oldRows.includes(row));
+    const height = added.reduce((sum, row) => sum + row.offsetHeight, 0);
+    for (const row of oldRows) if (row.isConnected && height) play(row, [{ transform: 'translateY(' + -height + 'px)' }, { transform: 'none' }], LAND_MS, EASE_MOVE);
+    for (const row of added) if (!trips.some(trip => trip.row === row)) play(row, [{ opacity: 0 }, { opacity: 1 }], 200, 'ease', LAND_MS - 60);
+  });
+}
+
+/**
+ * The card folds down to its lower edge until it is as high as a row, and goes along with the trail to its place there.
+ * It gets smaller by being cut, so nothing in it is squeezed, and it is one thing from start to end.
+ */
+function fly({ card, row, from, to }) {
+  const box = el('div', 'flyer ' + cardKind(card), '');
+  const picture = card.panel.cloneNode(true);
+  const copy = row.cloneNode(true);
+  // Only a picture of them. The real ones have been read out, and are there to be used.
+  box.inert = true;
+  picture.removeAttribute('role');
+  copy.removeAttribute('open');
+  const width = Math.max(from.width, to.width);
+  Object.assign(box.style, { left: from.left + 'px', top: from.top + 'px', width: width + 'px', height: from.height + 'px' });
+  Object.assign(picture.style, { width: from.width + 'px', opacity: 0 });
+  Object.assign(copy.style, { width: to.width + 'px', height: to.height + 'px' });
+  box.append(picture, copy);
+  document.body.append(box);
+  row.style.visibility = 'hidden';
+  // Off the screen is far enough, however long the page is.
+  const down = Math.min(to.bottom, Math.max(from.bottom, innerHeight + 60)) - from.bottom;
+  play(picture, [{ opacity: 1 }, { opacity: 0 }], 150, 'ease');
+  play(copy, [{ opacity: 0 }, { opacity: 1 }], 180, 'ease', 130);
+  box.animate([
+    { clipPath: 'inset(0 ' + (width - from.width) + 'px 0 0 round 18px)' },
+    { clipPath: 'inset(' + (from.height - to.height) + 'px ' + (width - to.width) + 'px 0 0 round 10px)' },
+  ], { duration: 300, easing: EASE_MOVE, fill: 'forwards' });
+  const trip = box.animate([{ transform: 'none' }, { transform: 'translate(' + (to.left - from.left) + 'px,' + down + 'px)' }],
+    { duration: LAND_MS, easing: EASE_MOVE, fill: 'forwards' });
+  return trip.finished.catch(() => {}).then(() => { row.style.visibility = ''; box.remove(); });
+}
+
+/** Makes a strip as low as it can be without any button lying under the pointer. */
+function fitStrips() {
+  const covers = () => [...$('pending').querySelectorAll('button')].some(button => {
+    const box = button.getBoundingClientRect();
+    return box.width && pointer.y > box.top - 12 && pointer.y < box.bottom + 12;
+  });
+  const strip = [...document.querySelectorAll('.left')].at(-1);
+  if (!strip || !pointer) return;
+  for (let height = 44; covers() && height < 200; height += 12) strip.style.height = height + 'px';
+}
+
+function closeGaps() {
+  if (!document.querySelector('.left')) return;
+  change(() => {
+    later.push(slide());
+    for (const strip of document.querySelectorAll('.left')) strip.remove();
+  });
+}
+
+/** What is there when nothing waits. Calls that nobody answered stay until someone says that they saw it. */
+function renderEmpty() {
+  const text = stats.killed ? 'The kill switch is on, so every call is refused.' : 'Calls that match an approval rule will stop here until you decide.';
+  const n = missed.length;
+  if (emptyShows === n + text) return;
+  emptyShows = n + text;
+  const box = $('no-pending');
+  box.textContent = n ? '' : text;
+  if (!n) return;
+  const seen = el('button', 'btn', 'Got it');
+  seen.onclick = () => { missed = []; change(renderEmpty); };
+  box.append(el('div', 'missed', '',
+    el('b', '', 'You missed ' + n + (n === 1 ? ' call' : ' calls')),
+    el('p', 'small muted', 'Nobody answered in time, so ' + (n === 1 ? 'it was' : 'they were') + ' refused. ' + (n === 1 ? missed[0] : 'The audit trail below shows which.')), seen));
 }
 
 function renderNote() {
@@ -752,7 +1062,8 @@ function renderKill() {
   put($('status-pill'), 'className', 'pill' + (!online ? ' pill-lost' : killed ? ' pill-killed' : ''));
   // A cap that tripped here may have stopped only this one, and then the button still has something to do.
   put($('kill-btn'), 'hidden', killed && online && everyoneStopped);
-  put($('killed'), 'hidden', !killed);
+  // The card says it first, and the banner takes over when the card leaves.
+  put($('killed'), 'hidden', !killed || [...cards.values()].some(c => c.settled?.status === 'killed'));
   put($('kill-title'), 'textContent', everyoneStopped && !notStopped ? 'All agents are stopped' : 'The kill switch is on, so every call is refused');
   put($('kill-reason'), 'textContent', killed ? shown(whyKilled(stats.killReason || 'No reason was given.')) : '');
   put($('kill-left'), 'textContent', notStopped ? shown(notStopped) + ' Quit the apps that use them.' : '');
@@ -876,8 +1187,10 @@ function renderAudit(audit) {
     row.remove();
     rows.delete(hash);
   }
+  // What became of a card is written down here when the card gets here.
+  const until = Math.min(...audit.filter(e => e.event === 'APPROVAL_DECIDED' && cards.get(e.details.approvalId)?.kind).map(e => e.seq));
   for (const e of [...audit].reverse()) {
-    if (rows.has(e.hash)) continue;
+    if (rows.has(e.hash) || e.seq >= until) continue;
     const row = logRow(e);
     rows.set(e.hash, row);
     $('audit').prepend(row);
@@ -901,10 +1214,9 @@ function render(data) {
     clearTimeout(relockTimer);
   }
   waiting = data.pending;
+  latestAudit = data.audit;
   put($('relock'), 'hidden', !signKey);
   renderNote();
-  renderKill();
-  renderLock();
   renderSpend('hr', stats.spendHourUsd, stats.maxSpendHourUsd);
   renderSpend('day', stats.spendDayUsd, stats.maxSpendDayUsd);
   put($('cnt-allow'), 'textContent', String(stats.totalAllowed));
@@ -912,8 +1224,20 @@ function render(data) {
   put($('cnt-block'), 'className', stats.totalBlocked ? 'sev-critical' : '');
   put($('cnt-error'), 'textContent', String(stats.recentErrorCount));
   put($('cnt-error'), 'className', stats.recentErrorCount ? 'sev-high' : '');
+  renderTeam(data.team || []);
   renderCards(data.pending, data.history);
+  renderKill();
+  renderLock();
   renderAudit(data.audit);
+}
+
+/** Says for which projects a team file adds rules. */
+function renderTeam(team) {
+  const lines = team.map(t => t.broken
+    ? 'The team file of ' + shown(t.project) + " can't be used, so every call there is refused. Run npx haltwing team check in that folder."
+    : 'Team rules on for ' + shown(t.project) + ': ' + t.rules + (t.rules === 1 ? ' rule.' : ' rules.'));
+  put($('team'), 'textContent', lines.join(' '));
+  put($('team'), 'hidden', !lines.length);
 }
 
 async function refresh() {
@@ -969,7 +1293,10 @@ $('reset-btn').onclick = () => askReset(true);
 $('reset-no').onclick = () => askReset(false);
 $('reset-yes').onclick = reset;
 $('pending').onpointerenter = () => { pointerOnCards = true; };
-$('pending').onpointerleave = () => { pointerOnCards = false; };
+$('pending').onpointerleave = () => {
+  pointerOnCards = false;
+  closeGaps();
+};
 keepPolling();
 poll();
 </script>
@@ -1052,7 +1379,20 @@ function orElse<T>(fallback: T, read: () => T): T {
 const areApprovals = (list: unknown): list is PendingApproval[] =>
   Array.isArray(list) && list.every((a: PendingApproval | null) => typeof a?.id === "string" && typeof a.createdAt === "string");
 
+/** Which project's team rules a proxy adds. Shown so that people can see that they are on. */
+interface TeamShown {
+  project: string;
+  rules: number;
+  broken: boolean;
+}
+
+const isTeamShown = (v: unknown): v is TeamShown => {
+  const team = v as Partial<TeamShown> | null;
+  return typeof team === "object" && team !== null && typeof team.project === "string" && typeof team.rules === "number" && typeof team.broken === "boolean";
+};
+
 interface PeerState {
+  team?: unknown;
   stats: { totalAllowed: number; totalBlocked: number; recentErrorCount: number };
   pending: PendingApproval[];
   history: PendingApproval[];
@@ -1088,6 +1428,7 @@ export async function startAirlockServer(options: {
   peers?: PeerRegistry;
   serverId?: string;
   slackSigningSecret?: string;
+  team?: Team | null;
 }): Promise<AirlockServerHandle> {
   const { port, airlock, circuit, audit, operator, peers, slackSigningSecret } = options;
 
@@ -1141,6 +1482,8 @@ export async function startAirlockServer(options: {
       let pending = airlock.listPending();
       let history = airlock.listHistory(20);
       const silentServers: string[] = [];
+      const own = options.team;
+      const team: TeamShown[] = own ? [{ project: own.project, rules: own.rules.count, broken: own.problem !== undefined }] : [];
       if (!fromPeer && peers) {
         for (const { peer: { serverId }, status, body } of await peers.ask("/api/state")) {
           const peer = body as PeerState | null;
@@ -1148,6 +1491,7 @@ export async function startAirlockServer(options: {
           if (status !== 200 || !areApprovals(peer?.pending) || !areApprovals(peer.history)) continue;
           pending = pending.concat(peer.pending);
           history = history.concat(peer.history);
+          if (Array.isArray(peer.team)) team.push(...peer.team.filter(isTeamShown));
           stats.totalAllowed += Number(peer.stats?.totalAllowed) || 0;
           stats.totalBlocked += Number(peer.stats?.totalBlocked) || 0;
           stats.recentErrorCount += Number(peer.stats?.recentErrorCount) || 0;
@@ -1160,6 +1504,7 @@ export async function startAirlockServer(options: {
         stats, pending, history, audit: recent, operator: operator.record(),
         passcodeChanged: operator.wasReplaced(), silent: silentServers,
         everyoneStopped: fs.existsSync(userKillFile()), notStopped: killProblem(),
+        team: [...new Map(team.map(({ project, rules, broken }) => [JSON.stringify([project, rules, broken]), { project, rules, broken }])).values()].slice(0, 20),
       });
       return;
     }

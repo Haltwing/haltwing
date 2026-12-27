@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import test, { type TestContext } from "node:test";
 import vm from "node:vm";
+import { DEFAULT_CONFIG } from "../src/config.js";
 import { startAirlockServer, type AirlockServerHandle } from "../src/proxy/airlock-ui.js";
 import { createOperatorRecord, saveOperatorRecord } from "../src/shields/operator.js";
 import { userKillFile } from "../src/shields/running.js";
@@ -15,7 +16,10 @@ const PASSCODE = "correct horse battery";
 const RECORD = createOperatorRecord(PASSCODE);
 
 type Box = { left: number; top: number; width: number };
-interface ClickEvent { target: Element; detail: number; preventDefault(): void; stopPropagation(): void }
+interface PageEvent { target?: Element; detail?: number; clientX?: number; clientY?: number; key?: string; repeat?: boolean; preventDefault?(): void; stopPropagation?(): void }
+type Frame = Record<string, string | number>;
+/** The frames of everything that was animated. */
+const moves: Frame[] = [];
 
 class Element {
   children: Array<Element | string> = [];
@@ -30,14 +34,25 @@ class Element {
   href = "";
   focused = 0;
   focus() { this.focused++; }
+  setAttribute() {}
   removeAttribute() {}
   cloneNode() { return new Element(this.tag); }
+  replaceWith(node: Element) {
+    node.parent = this.parent;
+    this.parent!.children.splice(this.parent!.children.indexOf(this), 1, node);
+  }
+  animate(frames: Frame[]) { moves.push(...frames); return { finished: Promise.resolve() }; }
+  querySelector() { return new Element("path"); }
+  querySelectorAll(tag: string) { return this.all().filter((el) => el.tag === tag); }
+  get isConnected(): boolean { return this.tag === "body" || Boolean(this.parent?.isConnected); }
+  get offsetWidth() { return this.getBoundingClientRect().width; }
+  get offsetHeight() { return 0; }
   prepend(...nodes: Element[]) { for (const n of nodes) n.parent = this; this.children.unshift(...nodes); }
   value = "";
   onclick?: () => unknown;
   onpointerenter?: () => void;
   onpointerleave?: () => void;
-  classList = { add: () => {}, remove: () => {} };
+  classList = { add: () => {}, remove: () => {}, toggle: () => {} };
   constructor(readonly tag: string, readonly place: (el: Element) => Box = () => ({ left: 0, top: 0, width: 0 })) {}
   get textContent(): string { return this.text + this.children.map((c) => (typeof c === "string" ? c : c.textContent)).join(""); }
   set textContent(value: string) { this.text = value; this.children = []; }
@@ -46,15 +61,18 @@ class Element {
     this.children.push(...nodes);
   }
   remove() { this.parent!.children = this.parent!.children.filter((c) => c !== this); }
-  closest() { return this.tag === "button" ? this : null; }
+  closest(tag: string) { return this.tag === tag ? this : null; }
   get shown(): boolean { return !this.hidden && (this.parent?.shown ?? true); }
-  getBoundingClientRect(): Box { return this.shown ? this.place(this) : { left: 0, top: 0, width: 0 }; }
+  getBoundingClientRect() {
+    const { left, top, width } = this.shown ? this.place(this) : { left: 0, top: 0, width: 0 };
+    return { left, top, width, height: 40, right: left + width, bottom: top + 40 };
+  }
   all(): Element[] { return this.children.flatMap((c) => (typeof c === "string" ? [] : [c, ...c.all()])); }
 }
 
 const CARD = 200;
 
-async function open(t: TestContext, ui: AirlockServerHandle) {
+async function open(t: TestContext, ui: AirlockServerHandle, { lessMotion = false } = {}) {
   let clock = 10_000;
   const root = new Element("body");
   const ids = new Map<string, Element>();
@@ -64,7 +82,7 @@ async function open(t: TestContext, ui: AirlockServerHandle) {
     parent.append(el);
     return el;
   };
-  for (const id of ["status-pill", "note", "spend-hr", "spend-day", "cnt-allow", "cnt-block", "audit", "lock", "passcode", "icon", "kill-title", "kill-left", "waiting", "lockbox", "lock-title", "lock-text", "lock-command", "lock-error", "bar-hr", "bar-day", "cnt-error", "log-about", "arrow"]) add(id);
+  for (const id of ["status-pill", "note", "spend-hr", "spend-day", "cnt-allow", "cnt-block", "audit", "lock", "passcode", "icon", "kill-title", "kill-left", "waiting", "lockbox", "lock-title", "lock-text", "lock-command", "lock-error", "bar-hr", "bar-day", "cnt-error", "log-about", "arrow", "team", "trail"]) add(id);
   const at = (left: number, top: number) => () => ({ left, top, width: 90 });
   add("relock", root, at(700, 0));
   add("kill-btn", root, at(900, 0)).text = "Stop all agents";
@@ -84,25 +102,39 @@ async function open(t: TestContext, ui: AirlockServerHandle) {
     if (!card.parent) return { left: 0, top: 0, width: 0 };
     const row = pending.children.filter((c) => c !== ids.get("no-pending")).indexOf(card);
     const column = el.parent!.children.indexOf(el);
+    // The card itself. Everything else that isn't a button has no size here.
+    if (el === card) return { left: 0, top: (banner.hidden ? 100 : 200) + row * CARD, width: 400 };
+    if (el.tag !== "button") return { left: 0, top: 0, width: 0 };
     return { left: column * 100, top: (banner.hidden ? 100 : 200) + row * CARD + (el.className.includes("whole-btn") ? 100 : 150), width: 90 };
   };
 
-  let onCapture: ((e: ClickEvent) => void) | undefined;
+  const listeners = new Map<string, (e: PageEvent) => void>();
+  const listen = (type: string, fn: (e: PageEvent) => void) => void listeners.set(type, fn);
+  const fire = (type: string, e: PageEvent = {}) => {
+    let stopped = false;
+    listeners.get(type)!({ detail: 0, clientX: 0, clientY: 0, target: root, ...e, preventDefault: () => (stopped = true), stopPropagation: () => (stopped = true) });
+    return !stopped;
+  };
   const html = await (await fetch(ui.url)).text();
   const timers: Array<{ run: () => void; ms: number }> = [];
   const document = {
     title: "",
+    hidden: false,
+    body: root,
     getElementById: (id: string) => ids.get(id) ?? null,
     createElement: (tag: string) => new Element(tag, placeInCard),
-    querySelectorAll: () => root.all().filter((el) => el.tag === "button"),
-    addEventListener: (_: string, fn: (e: ClickEvent) => void) => (onCapture = fn),
+    createElementNS: (_: string, tag: string) => new Element(tag),
+    querySelector: (what: string) => (what === "header" ? new Element("header") : root.all().find((el) => `.${el.className}` === what) ?? null),
+    querySelectorAll: (what: string) => root.all().filter((el) => (what === "button" ? el.tag === what : `.${el.className}` === what)),
+    addEventListener: listen,
   };
   const context = vm.createContext({
-    document,
+    document, console,
     fetch: (url: string, init?: RequestInit) => fetch(ui.url + url, init),
     performance: { now: () => clock },
     setTimeout: (run: () => void, ms: number) => timers.push({ run, ms }), clearTimeout: () => {},
     crypto, TextEncoder, AbortSignal, atob, btoa,
+    addEventListener: listen, innerHeight: 900, matchMedia: () => ({ matches: lessMotion }),
   }) as vm.Context & { refresh(): Promise<void>; unlock(e: unknown): Promise<void> };
   vm.runInContext(/<script>([\s\S]*)<\/script>/.exec(html)![1], context);
   const refresh = () => context.refresh();
@@ -131,15 +163,22 @@ async function open(t: TestContext, ui: AirlockServerHandle) {
     press: async ({ left, top }: Box, detail = 1) => {
       const target = buttons().find((b) => { const r = b.getBoundingClientRect(); return r.left === left && r.top === top; });
       if (!target || target.disabled) return;
-      let stopped = false;
-      onCapture!({ target, detail, preventDefault: () => {}, stopPropagation: () => (stopped = true) });
-      if (!stopped) await target.onclick?.();
+      if (fire("click", { target, detail, clientX: left + 5, clientY: top + 5 })) await target.onclick?.();
     },
+    /** The mouse goes to that spot, and stays there. */
+    moveTo: ({ left, top }: Box, by = 0) => void fire("pointermove", { clientX: left + 5 + by, clientY: top + 5 }),
+    comeBack: () => void fire("focus"),
+    /** Says if the browser may do what this key does. */
+    key: (key: string, target: Element = root, repeat = false) => fire("keydown", { key, target, repeat }),
+    keyUp: (key: string) => fire("keyup", { key }),
+    /** The keyboard goes to another button, which gets its ring. */
+    ring: () => void fire("focusin"),
+    button: (label: string, nth?: number) => find(label, nth),
   };
 }
 
 async function start(t: TestContext, overrides: Partial<HaltwingConfig> = {}) {
-  const { config } = setup(t, { approvalTimeoutMs: 60_000, ...overrides });
+  const { config } = setup(t, { approvalTimeoutMs: DEFAULT_CONFIG.approvalTimeoutMs, ...overrides });
   saveOperatorRecord(config.operatorFile, RECORD);
   const s = stdio(config);
   const { airlock, circuit, audit, operator } = s.proxy;
@@ -312,7 +351,7 @@ test("retest 3: a card that is cut has a button for the whole call, and checks w
   assert.match(forged.text("note"), /doesn't belong to this card/);
 });
 
-test("the card explains the call, and says large and long enough that it was stopped", async (t) => {
+test("the card explains the call, and says that it was stopped only once it was", async (t) => {
   const x = await start(t);
   const page = await open(t, x.ui);
   await x.hold();
@@ -326,14 +365,8 @@ test("the card explains the call, and says large and long enough that it was sto
   assert.ok(!seen().includes(stopped), "not before it is true");
   await page.press(page.where("Deny"));
   await page.refresh();
-  assert.ok(seen().includes(`STOPPED${stopped}`));
-  assert.match(page.cardClass(), / stopped$/);
-  page.wait(10_000);
-  await page.refresh();
-  assert.ok(seen().includes(stopped), "still there after 10 seconds");
-  page.wait(3000);
-  await page.refresh();
-  assert.ok(!seen().includes(stopped));
+  assert.ok(seen().includes(`Denied${stopped}`));
+  assert.match(page.cardClass(), / settled denied$/);
 });
 
 test("a card without help, or with help that makes no sense, looks like it did before", async (t) => {
@@ -416,6 +449,20 @@ test("a wrong passcode says so until the next try", async (t) => {
   assert.equal(page.text("lock-error"), "", "gone with the next try, also when it is locked again");
 });
 
+test("the clock starts at 1:50, and turns red for the last 15 seconds", async (t) => {
+  const x = await start(t);
+  await x.hold();
+  const [held] = x.proxy.airlock.listPending();
+  assert.equal(Date.parse(held.expiresAt) - Date.parse(held.createdAt), 110_000);
+  const clock = async () => (await open(t, x.ui)).el("pending").all().find((el) => /^clock/.test(el.className))!;
+  assert.match((await clock()).textContent, /^1:(50|4\d)left to answer$/);
+  for (const [seconds, text, look] of [[75, "1:15", "clock"], [60, "1:00", "clock"], [16, "0:16", "clock"], [15, "0:15", "clock soon"], [5, "0:05", "clock soon"]] as const) {
+    held.expiresAt = new Date(Date.now() + seconds * 1000 - 100).toISOString();
+    const { textContent, className } = await clock();
+    assert.deepEqual([textContent, className], [`${text}left to answer`, look]);
+  }
+});
+
 test("the browser tab says that a call waits, and goes back to normal after", async (t) => {
   const x = await start(t);
   const page = await open(t, x.ui);
@@ -425,11 +472,11 @@ test("the browser tab says that a call waits, and goes back to normal after", as
 
   await x.hold();
   await page.refresh();
-  assert.match(page.tab().title, /^(1:00|0:5\d) Call waiting \| Haltwing$/);
+  assert.match(page.tab().title, /^1:(50|4\d) Call waiting \| Haltwing$/);
   assert.match(page.tab().icon, />1<\/text>/);
   await x.hold();
   await page.refresh();
-  assert.match(page.tab().title, /^(1:00|0:5\d) 2 calls waiting \| Haltwing$/);
+  assert.match(page.tab().title, /^1:(50|4\d) 2 calls waiting \| Haltwing$/);
   assert.match(page.tab().icon, />2<\/text>/);
 
   for (const { id } of x.proxy.airlock.listPending()) x.proxy.airlock.decide(id, "denied", "someone else");
@@ -452,6 +499,7 @@ test("the log says in words what happened, and still has everything behind it", 
   await page.refresh();
   page.wait(1000);
   await page.press(page.where("Deny"));
+  page.wait(2500); // The card is in the log by then.
   x.proxy.audit.log("KILLSWITCH_ENGAGED", "BLOCK", { reason: "constructor" });
   x.proxy.audit.log("CIRCUIT_TRIPPED", "BLOCK", { code: "constructor", costUsd: "a lot" });
   x.proxy.audit.log("SOMETHING_NEW" as never, "ALLOW", { note: "from another version" });
@@ -462,4 +510,196 @@ test("the log says in words what happened, and still has everything behind it", 
     assert.ok(log.includes(text), text);
   }
   assert.doesNotMatch(log, /native code|\[object/);
+});
+
+const lines = (page: { el(id: string): Element }) => page.el("audit").children.map((row) => ((row as Element).children[0] as Element).children.map((c) => (c as Element).textContent)[1]);
+const moved = () => moves.splice(0).some((f) => (f.transform ?? "none") !== "none" || f.clipPath);
+
+test("every ending says what is known to be true, and then goes into the audit trail as its own line", async (t) => {
+  const never = "DROP TABLE t1 never reached s. Nothing was changed by this call.";
+  const endings: Array<[string, (x: Awaited<ReturnType<typeof start>>, page: Awaited<ReturnType<typeof open>>) => unknown, string, string, number]> = [
+    ["approved", (_, page) => page.press(page.where("Approve once")), "ApprovedDROP TABLE t1 was let through to s.The next call like this one will wait for you again.", "You approved it", 1500],
+    ["denied", (_, page) => page.press(page.where("Deny")), `Denied${never}`, "You denied it", 2400],
+    ["killed-one", (_, page) => page.press(page.where("Kill agent")), `All agents stopped${never}They stay stopped until you reset the kill switch.`, "You killed the agent", 2400],
+    ["denied", (x) => x.proxy.airlock.decide(x.heldId()!, "denied", "slack:@ana"), `Denied by @ana in Slack${never}`, "@ana in Slack denied it", 2400],
+  ];
+  for (const [look, end, words, line, ms] of endings) {
+    fs.rmSync(userKillFile(), { force: true });
+    const x = await start(t);
+    await x.hold();
+    const page = await open(t, x.ui);
+    await page.unlock();
+    page.wait(1000);
+    await end(x, page);
+    await new Promise((r) => setTimeout(r, 20));
+    await page.refresh();
+    assert.match(page.cardClass(), new RegExp(` settled ${look}$`));
+    assert.ok(page.text("pending").includes(words), page.text("pending"));
+    assert.ok(!lines(page).includes(line), "the card says it first");
+    if (look === "killed-one") assert.equal(page.el("killed").shown, false, "and the banner comes after it");
+    page.wait(ms - 100);
+    await page.refresh();
+    assert.ok(page.text("pending").includes(words), `still there after ${ms - 100} ms`);
+    page.wait(200);
+    await page.refresh();
+    assert.ok(!page.text("pending").includes(words));
+    assert.ok(lines(page).includes(line), lines(page).join());
+    if (look === "killed-one") assert.ok(page.el("killed").shown);
+    assert.equal(x.ran(), look === "approved" ? 1 : 0);
+  }
+});
+
+test("an approval doesn't claim that the call was let through before the proxy says so, or that it ran", async (t) => {
+  const x = await start(t);
+  await x.hold();
+  t.mock.method(x.proxy.audit, "getRecent", () => []);
+  const page = await open(t, x.ui);
+  await page.unlock();
+  page.wait(1000);
+  await page.press(page.where("Approve once"));
+  await until("the approved call", () => x.ran() === 1);
+  await page.refresh();
+  assert.match(page.text("pending"), /ApprovedIt counts for this one call only\./);
+  assert.doesNotMatch(page.text("pending"), /let through to| ran\b/);
+});
+
+test("a call that nobody answered is still mentioned until someone says that they saw it", async (t) => {
+  const x = await start(t, { approvalTimeoutMs: 400 });
+  await x.hold();
+  await x.hold();
+  const page = await open(t, x.ui);
+  await until("both to run out", () => x.proxy.airlock.listPending().length === 0);
+  await page.refresh();
+  assert.match(page.cardClass(), / settled timed_out$/);
+  assert.ok(page.text("pending").includes("Nobody answeredSo it was refused. DROP TABLE t1 never reached s."));
+  page.wait(4100);
+  await page.refresh();
+  assert.match(page.text("no-pending"), /^You missed 2 calls/);
+  page.wait(60 * 60 * 1000);
+  await page.refresh();
+  assert.ok(page.offers("Got it"), "an hour later too");
+  await page.press(page.where("Got it"));
+  assert.match(page.text("no-pending"), /^Calls that match an approval rule/);
+});
+
+test("a call that its app gave up on isn't shown as denied by someone", async (t) => {
+  const x = await start(t);
+  await x.hold();
+  const page = await open(t, x.ui);
+  x.proxy.airlock.stop();
+  await page.refresh();
+  assert.match(page.cardClass(), / settled gone$/);
+  assert.match(page.text("pending"), /Haltwing was closed/);
+  assert.doesNotMatch(page.text("pending"), /system:|Denied/);
+});
+
+test("a button that came to a mouse that didn't move waits longer", async (t) => {
+  const x = await start(t);
+  await x.hold();
+  await x.hold();
+  const page = await open(t, x.ui);
+  await page.unlock();
+  page.wait(1000);
+  const spot = page.where("Approve once");
+  page.moveTo(spot);
+  await page.press(spot);
+  await until("the first call", () => x.ran() === 1);
+  await page.refresh();
+  const comesUp = async () => {
+    page.wait(1600);
+    await page.refresh();
+    assert.deepEqual(page.where("Approve once"), spot, "the second one is there now");
+  };
+  await comesUp();
+  page.wait(1500);
+  await page.press(spot);
+  assert.equal(x.ran(), 1, "1.5 seconds, and the mouse is where it was");
+  page.moveTo(spot, 2);
+  await page.press(spot);
+  assert.equal(x.ran(), 1, "a hand that only shook");
+  page.moveTo(spot, 30);
+  await page.press(spot);
+  await until("the second call", () => x.ran() === 2);
+
+  await x.hold();
+  await x.hold();
+  await page.refresh();
+  page.wait(5000);
+  await page.refresh();
+  page.wait(5000);
+  page.moveTo(spot);
+  await page.press(spot);
+  await until("the third call", () => x.ran() === 3);
+  await page.refresh();
+  await comesUp();
+  page.wait(2100);
+  await page.press(spot);
+  await until("the fourth call, without moving the mouse", () => x.ran() === 4);
+});
+
+test("keys that were meant for the window before this one do nothing, and work a moment later", async (t) => {
+  const x = await start(t);
+  const page = await open(t, x.ui);
+  page.wait(10_000);
+  const stop = page.button("Stop all agents");
+  for (const key of ["Tab", "Enter", " "]) assert.equal(page.key(key), true, "in ordinary use");
+  page.comeBack();
+  for (const key of ["Tab", "Enter", " "]) assert.equal(page.key(key, stop), false, `${key}, just after coming back`);
+  for (const key of ["a", "Escape", "F5", "PageDown"]) assert.equal(page.key(key), true, `${key} presses nothing, so it works`);
+  const input = new Element("input");
+  for (const key of ["Tab", "Enter", " "]) assert.equal(page.key(key, input), true, "the passcode can be typed at once");
+
+  page.comeBack();
+  page.key("Enter", stop);
+  page.wait(1600);
+  assert.equal(page.key("Enter", stop, true), false, "held down since then");
+  assert.equal(page.keyUp("Enter"), false);
+  assert.equal(page.key("Enter", stop), true, "a new press counts");
+  assert.equal(page.key("Tab"), true);
+});
+
+test("Enter right after Tab doesn't stop all agents, and the mouse still does at once", async (t) => {
+  const x = await start(t);
+  const page = await open(t, x.ui);
+  page.wait(5000);
+  const stop = page.where("Stop all agents");
+  page.ring();
+  page.wait(100);
+  await page.press(stop, 0);
+  assert.equal(x.proxy.circuit.isKillSwitchEngaged(), false, "nobody can have seen the ring yet");
+  page.wait(750);
+  await page.press(stop, 0);
+  assert.equal(x.proxy.circuit.isKillSwitchEngaged(), true, "the ring was there, so it is meant");
+
+  fs.rmSync(userKillFile());
+  const y = await start(t);
+  const other = await open(t, y.ui);
+  other.wait(5000);
+  other.ring();
+  await other.press(other.where("Stop all agents"));
+  assert.equal(y.proxy.circuit.isKillSwitchEngaged(), true, "a click isn't held up");
+});
+
+test("with less motion, nothing moves, and everything is said all the same", async (t) => {
+  for (const lessMotion of [true, false]) {
+    moves.length = 0;
+    fs.rmSync(userKillFile(), { force: true });
+    const x = await start(t);
+    await x.hold();
+    const page = await open(t, x.ui, { lessMotion });
+    await page.unlock();
+    for (const [label, words] of [["Approve once", "Approved"], ["Deny", "Denied"], ["Kill agent", "All agents stopped"]]) {
+      page.wait(1000);
+      await page.press(page.where(label));
+      await page.refresh();
+      assert.ok(page.text("pending").includes(words));
+      page.wait(3000);
+      await page.refresh();
+      assert.ok(!page.text("pending").includes(words));
+      if (label === "Kill agent") break;
+      await x.hold();
+      await page.refresh();
+    }
+    assert.equal(moved(), !lessMotion);
+  }
 });

@@ -24,9 +24,11 @@ const data = (s: string) => s.replace(/%/g, "%25").replace(/\r/g, "%0D").replace
 const property = (s: string) => data(s).replace(/:/g, "%3A").replace(/,/g, "%2C");
 
 /** A GitHub Actions annotation, shown on the file in the pull request. */
+export const annotation = (level: "error" | "warning", file: string, line: number, title: string, message: string) =>
+  `::${level} file=${property(file)},line=${line},title=${property(title)}::${data(message)}`;
+
 export function githubAnnotation(file: string, source: string, finding: ScanFinding, failing: boolean): string {
   const at = finding.server ? source.indexOf(JSON.stringify(finding.server)) : -1;
   const line = at === -1 ? 1 : source.slice(0, at).split("\n").length;
-  const title = property(`Haltwing: ${finding.code}`);
-  return `::${failing ? "error" : "warning"} file=${property(file)},line=${line},title=${title}::${data(`${finding.message} ${finding.remediation}`)}`;
+  return annotation(failing ? "error" : "warning", file, line, `Haltwing: ${finding.code}`, `${finding.message} ${finding.remediation}`);
 }

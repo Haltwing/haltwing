@@ -69,6 +69,8 @@ export class TelegramApprovalBridge {
       ...(help
         ? ["", help.verdict, `${short(help.does)}${help.more ? ` ${short(help.more)}` : ""}`, `Can you undo it? ${short(help.undo)}`, `Approve only if ${short(help.approveIf)}`, ""]
         : []),
+      ...(approval.developer ? [`Developer: ${short(approval.developer)}`] : []),
+      ...(approval.project ? [`Project: ${short(approval.project)}`] : []),
       `Agent: ${short(approval.agentId)}`,
       `Server: ${short(approval.serverId)}`,
       `Tool: ${short(approval.toolName)}`,
@@ -178,7 +180,8 @@ export class TelegramApprovalBridge {
 
     const actor = cb.from?.username
       ? `telegram:@${cb.from.username}`
-      : `telegram:${cb.from?.first_name ?? "operator"}`;
+      : // Anyone can take any first name, also one that looks like a username. The number can't be chosen.
+        `telegram:${showHidden(cutText(cb.from?.first_name ?? "operator", 60)).replace(/^@+/, "")}${cb.from?.id === undefined ? "" : ` (id ${cb.from.id})`}`;
 
     const result = this.onDecision(approvalId, action, actor);
     if (result === "unknown") return "unknown";

@@ -8,6 +8,7 @@ import { OperatorGate } from "../shields/operator.js";
 import { userKillFile } from "../shields/running.js";
 import { ledgerFile, SpendLedger } from "../shields/spend-ledger.js";
 import type { HaltwingConfig } from "../types.js";
+import type { Team } from "../team/rules.js";
 import { stringsIn } from "../util/json.js";
 import { SseReader } from "../util/sse.js";
 import { startAirlockServer, type AirlockServerHandle } from "./airlock-ui.js";
@@ -195,14 +196,16 @@ export async function startLlmHttpProxy(options: {
   config: HaltwingConfig;
   /** Serve the Airlock API too, so the console can show spend and stop this proxy. */
   enableAirlockUi?: boolean;
+  /** Only its caps matter here, because model requests have no tools to hold. */
+  team?: Team | null;
 }): Promise<LlmProxyHandle> {
-  const { port, upstreamBaseUrl, config, enableAirlockUi } = options;
+  const { port, upstreamBaseUrl, config, enableAirlockUi, team } = options;
   const normalizedUpstream = upstreamBaseUrl.replace(/\/+$/, "");
   const operator = new OperatorGate(config.operatorFile);
   const audit = new AuditLogger(config.auditLogPath, config.workspace, config.agentId);
   const circuit = new CircuitBreakerShield(
     config.circuitBreaker, config.killSwitchFile, operator, (since) => audit.spendSince(since),
-    { alsoWatch: userKillFile(), ledger: new SpendLedger(ledgerFile(config.auditLogPath)) },
+    { alsoWatch: userKillFile(), ledger: new SpendLedger(ledgerFile(config.auditLogPath)), teamCaps: team?.caps },
   );
 
   const handle = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
@@ -378,7 +381,7 @@ export async function startLlmHttpProxy(options: {
     try {
       uiHandle = await startAirlockServer({
         port: config.airlockPort, airlock, circuit, audit, operator, serverId: "llm-proxy",
-        peers: new PeerRegistry(peerDirectory(config)), slackSigningSecret: config.slackSigningSecret,
+        peers: new PeerRegistry(peerDirectory(config)), slackSigningSecret: config.slackSigningSecret, team,
       });
     } catch (err) {
       await closeServer(server);

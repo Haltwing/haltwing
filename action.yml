@@ -1,5 +1,5 @@
 name: Haltwing MCP scan
-description: Fails a pull request that adds a risky MCP server config, and marks the line in the diff.
+description: Fails a pull request that adds a risky MCP server or weakens the Haltwing rules of the repository, and marks the line in the diff.
 branding:
   icon: shield
   color: orange
@@ -20,11 +20,38 @@ runs:
         cd "$GITHUB_ACTION_PATH"
         npm ci --ignore-scripts --no-audit --no-fund
         npm run build
-    - name: Scan MCP configs
+    - name: Check MCP configs and team rules
       shell: bash
       env:
         FAIL_ON: ${{ inputs.fail-on }}
         SCAN_PATH: ${{ inputs.path }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        # Only for the commit the label was put on. After another push the event is a different one, and this is empty.
+        APPROVED_BY: ${{ github.event.action == 'labeled' && github.event.label.name == 'haltwing-approved' && github.event.sender.login || '' }}
       run: |
         cd "$SCAN_PATH"
-        node "$GITHUB_ACTION_PATH/dist/src/cli.js" scan --repo --fail-on "$FAIL_ON"
+        haltwing() { node "$GITHUB_ACTION_PATH/dist/src/cli.js" "$@"; }
+        status=0
+        approved=()
+        if [ -n "$APPROVED_BY" ]; then
+          approved=(--approved-by "$APPROVED_BY")
+          # Leaked keys stay red.
+          FAIL_ON=critical
+        fi
+        haltwing scan --repo --fail-on "$FAIL_ON" || status=$?
+        # GitHub tests the merge of both branches. Its first parent is the newest state of the branch this goes into.
+        if [ -n "$HEAD_SHA" ]; then
+          parents=$(git cat-file -p HEAD 2>/dev/null | sed -n -e 's/^parent //p' -e '/^$/q' | tr '\n' ' ') || true
+          read -r first second rest <<<"$parents" || true
+          if [ "$second" = "$HEAD_SHA" ] && [ -z "$rest" ]; then BASE_SHA=$first; fi
+        fi
+        # Says nothing if there is no .haltwing folder, now or before the pull request.
+        base=()
+        if [ -n "$BASE_SHA" ]; then
+          base=(--base "$BASE_SHA")
+          git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null ||
+            GIT_TERMINAL_PROMPT=0 git fetch --quiet --no-tags --depth=1 origin "$BASE_SHA" 2>/dev/null || true
+        fi
+        haltwing team check --if-present ${base[@]+"${base[@]}"} ${approved[@]+"${approved[@]}"} || status=$?
+        exit "$status"

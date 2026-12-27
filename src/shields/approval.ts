@@ -120,6 +120,8 @@ export class ApprovalAirlock {
 
   public async requestApproval(params: {
     workspace: string;
+    project?: string;
+    developer?: string;
     agentId: string;
     serverId: string;
     toolName: string;
@@ -242,7 +244,7 @@ export class ApprovalAirlock {
         signal: AbortSignal.timeout(10_000),
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          text: `[HALTWING AIRLOCK] ${approval.severity.toUpperCase()}: Agent "${forSlack(approval.agentId, 200)}" paused on ${forSlack(approval.toolName, 200)}`,
+          text: `[HALTWING AIRLOCK] ${approval.severity.toUpperCase()}: Agent "${forSlack(approval.agentId, 200)}" ${approval.developer ? `of ${forSlack(approval.developer, 100)} ` : ""}paused on ${forSlack(approval.toolName, 200)}${approval.project ? ` in ${forSlack(approval.project, 100)}` : ""}`,
           blocks: [
             {
               type: "header",
@@ -255,10 +257,12 @@ export class ApprovalAirlock {
             {
               type: "section",
               fields: [
+                ...(approval.developer ? [{ type: "mrkdwn", text: `*Developer:*\n${forSlack(approval.developer, 100)}` }] : []),
+                ...(approval.project ? [{ type: "mrkdwn", text: `*Project:*\n${forSlack(approval.project, 100)}` }] : []),
                 { type: "mrkdwn", text: `*Agent:*\n\`${forSlack(approval.agentId, 200)}\`` },
                 { type: "mrkdwn", text: `*Tool:*\n\`${forSlack(approval.toolName, 200)}\`` },
                 { type: "mrkdwn", text: `*Rule:*\n${forSlack(approval.ruleDescription, 500)}` },
-                { type: "mrkdwn", text: `*Airlock UI:*\n${this.airlockBaseUrl}` },
+                { type: "mrkdwn", text: `*Airlock UI:*\n${this.airlockBaseUrl}${approval.developer ? `\n(only on the computer of ${forSlack(approval.developer, 100)})` : ""}` },
               ],
             },
             {
