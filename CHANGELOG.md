@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.6.1
+
+Makes it harder to remove Haltwing by accident, after that happened in the first real install by an agent. What gets held, blocked or allowed has not changed.
+
+- **`setup` no longer hands the removal command to an agent.** It used to be the last thing it printed, so the agent passed it on, and it looked like the next step.
+- **`setup --undo` says what it does,** and pressing Enter now means no. `--yes` still skips the question.
+- **It names the apps to restart,** and says that Codex also runs inside the ChatGPT app.
+
 ## 0.6.0
 
 `haltwing setup` now protects the MCP servers in Codex too, and your agent can do the whole setup for you. What gets held, blocked or allowed has not changed.

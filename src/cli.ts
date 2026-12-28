@@ -356,7 +356,9 @@ async function runSetup(args: string[]): Promise<void> {
 
   const agree = async (servers: PlannedServer[]) => {
     if (args.includes("--yes")) return true;
-    const verb = undo ? "Restore" : servers.every((s) => s.state === "update") ? "Update" : "Protect";
+    // Someone who only presses Enter keeps their protection.
+    if (undo) return /^(y|yes)$/i.test((await ask(`\nTake Haltwing away from ${counted(servers.length, "server", "servers")}? Nothing checks ${servers.length === 1 ? "its" : "their"} calls then. [y/N] `)).trim());
+    const verb = servers.every((s) => s.state === "update") ? "Update" : "Protect";
     const what = project
       ? `Set this computer up for ${project.name}${servers.length > 0 ? `, and ${verb.toLowerCase()} ${counted(servers.length, "server", "servers")} of your own` : ""}`
       : `${verb} ${counted(servers.length, "server", "servers")}`;
@@ -417,8 +419,11 @@ async function runSetup(args: string[]): Promise<void> {
   const approve = finger ? "Held calls ask for your finger, and wait at http://127.0.0.1:8788." : "Approve calls at http://127.0.0.1:8788.";
   if (undo && unread.length === 0 && failed.size === 0 && removeTouchIdApp()) console.log("\nTouch ID is off again.");
   if (finished.length > 0) {
-    const apps = failed.size > 0 ? finished.map((p) => p.target.client).join(" and ") : "the apps above";
-    console.log(`\nRestart ${apps} to finish.` + (undo ? "" : ` ${approve} To take it all out: npx haltwing setup --undo`));
+    const apps = finished.map((p) => (p.target.client === "Codex" ? "Codex (it also runs inside the ChatGPT app, so quit and reopen that too)" : p.target.client));
+    const restart = `Restart ${apps.length > 1 ? `${apps.slice(0, -1).join(", ")} and ${apps.at(-1)}` : apps[0]}`;
+    // An agent passes on what it reads here, and people run the last command they see. So it doesn't get the one that removes Haltwing.
+    const more = isInteractive() ? " To take it all out: npx haltwing setup --undo" : finger ? " There is no other command to run." : "";
+    console.log(undo ? `\nHaltwing is out of these settings. ${restart} to finish.` : `\n${restart} to finish. ${approve}${more}`);
   } else if (!undo && !project && plans.every((p) => !p.error && p.servers.length === 0)) {
     console.log("\nNone of these apps has an MCP server yet, so there is nothing to protect. After you add one, run setup again.");
   } else if (finger && !hadFinger && !project) console.log(`\nRestart your AI apps to finish. ${approve}`);

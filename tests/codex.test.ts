@@ -76,6 +76,7 @@ for (const [what, text] of [["", EVERYTHING], [" with Windows line ends", EVERYT
     const done = run("setup", "--yes");
     assert.equal(done.code, 0, done.out);
     assert.match(done.out, /config\.toml/);
+  assert.match(done.out, /Restart Codex \(it also runs inside the ChatGPT app/);
     const { db, bare, web, "with space": spaced } = servers();
     const launcher = path.join(home, ".haltwing/bin/haltwing-node");
     assert.equal(db.command, launcher);

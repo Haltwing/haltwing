@@ -62,6 +62,8 @@ test("setup protects every local server, and undo puts each file back exactly", 
   const done = run("setup", "--yes");
   assert.equal(done.code, 0, done.out);
   assert.match(done.out, /by you and not your agent: run `npx haltwing passcode`/);
+  assert.match(done.out, /Restart Claude Desktop, Claude Code and Cursor to finish/);
+  assert.doesNotMatch(done.out, /--undo/, "an agent would pass it on, and people run the last command they see");
   const [desktop, code, cursor] = files.map(read);
   assert.equal(desktop.theme, "dark");
   assert.equal(code.numStartups, 7);
@@ -106,7 +108,7 @@ test("after an upgrade, setup moves servers to the new version, and changes noth
 
   fs.writeFileSync(config, "{}");
   const updated = run("setup", "--yes");
-  assert.match(updated.out, /update\s+db[\s\S]*Restart the apps/);
+  assert.match(updated.out, /update\s+db[\s\S]*Restart [A-Z].* to finish/);
   assert.equal(fs.readFileSync(file, "utf8"), current, "the same entry, running the new version");
 
   fs.writeFileSync(file, at("999.0.0"));
@@ -487,4 +489,19 @@ test("setup says which remote servers it doesn't cover, with a command that work
   });
   const answer = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }) });
   assert.match(await answer.text(), /asked \/mcp/);
+});
+
+test("pressing Enter at the question of --undo keeps the protection", (t) => {
+  if (spawnSync("python3", ["-c", "import pty"]).status !== 0) return t.skip("needs python3");
+  const { home, env, write, run } = fakeHome(t);
+  const file = write(".cursor/mcp.json", { mcpServers: { db: { command: "node", args: ["db.js"] } } });
+  run("setup", "--yes");
+  const undo = (answer: string) =>
+    spawnSync("python3", ["-c", TYPE_INTO_TERMINAL, `[y/N]=>${answer}`, process.execPath, CLI, "setup", "--undo"], { cwd: home, env, encoding: "utf8" }).stdout;
+  const kept = undo("");
+  assert.match(kept, /Take Haltwing away from 1 server\? Nothing checks its calls then/);
+  assert.match(kept, /Nothing was changed/);
+  assert.ok(read(file).mcpServers.db.args.includes("wrap"));
+  assert.match(undo("y"), /Haltwing is out of these settings\. Restart Cursor to finish/);
+  assert.deepEqual(read(file).mcpServers.db, { command: "node", args: ["db.js"] });
 });

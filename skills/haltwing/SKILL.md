@@ -23,7 +23,7 @@ If the user asked you to install or set up Haltwing, that is their yes. Start at
 2. `npx -y haltwing@latest setup --yes`. It keeps a copy of every file it edits in `~/.haltwing/backups`. It needs the network and writes in the home folder, so in a sandbox ask for permission to run it outside.
 3. Tell the user which servers are protected now, and which are not covered.
 4. If it ends with `NOT updated`, tell the user which file that was and that they need to quit the app and run it again.
-5. Tell the user what is left for them, as `setup` says at the end. They restart the apps that were changed, and that includes you, if you run in one. If it doesn't say that Touch ID is on, they also run `npx haltwing passcode` in a terminal, because until then held calls can only be denied.
+5. Tell the user what is left for them, as `setup` says at the end. They restart the apps that were changed, and that includes you, if you run in one. Codex also runs inside the ChatGPT app, so they quit that too. Don't show them the command that removes Haltwing unless they ask for it: people run the last command they see. If it doesn't say that Touch ID is on, they also run `npx haltwing passcode` in a terminal, because until then held calls can only be denied.
 
 For any other app, or a config that is shared through git, put this in front of the server's own command:
 
