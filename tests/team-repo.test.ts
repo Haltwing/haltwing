@@ -456,7 +456,7 @@ test("setup says what a cloned project adds, asks, and starts nothing of it", (t
   assert.ok(fs.existsSync(who.own("haltwing.config.json")));
   assert.deepEqual([".mcp.json", TEAM_FILE, TEAM_LOCK].map(repo.read), before);
   assert.equal(repo.trace(), "", "nothing of the project ran");
-  assert.match(who.run(parent, "setup", "--dry-run").out, /No Claude Desktop, Claude Code or Cursor config found/);
+  assert.match(who.run(parent, "setup", "--dry-run").out, /No Claude Desktop, Claude Code, Cursor or Codex config found/);
   assert.match(who.run(parent, "setup", "nowhere", "--yes").out, /doesn't know nowhere\. Nothing was changed\. There is no folder/);
   assert.match(who.run(parent, "setup", ".", "--yes").out, /shares no Haltwing rules/);
 });

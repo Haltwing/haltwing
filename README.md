@@ -27,7 +27,7 @@ Stop destructive tool calls (`DROP TABLE`, rogue Stripe refunds, `.env` exfiltra
 ## Quickstart
 
 ```bash
-# Protect every local MCP server in Claude Desktop, Claude Code and Cursor.
+# Protect every local MCP server in Claude Desktop, Claude Code, Cursor and Codex.
 # Shows the changes and asks first. Undo with: npx haltwing setup --undo
 npx haltwing setup
 
@@ -56,6 +56,16 @@ npx haltwing reset
 # Cryptographically verify tamper-evident audit logs
 npx haltwing verify-audit
 ```
+
+### Let your agent install it
+
+Paste this to Claude Code, Codex, Cursor or any agent that can run commands:
+
+```text
+Install Haltwing for me: run npx -y haltwing@latest setup --yes, then tell me what I have to do next.
+```
+
+It is the same `setup`, without the question. You restart your apps and approve calls yourself. Without Touch ID, you also set the passcode yourself.
 
 ### Upgrading
 

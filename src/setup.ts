@@ -10,6 +10,7 @@ import { splitWrapped, type McpServerEntry } from "./shields/scanner.js";
 import { SchemaPinShield, type PinCopy } from "./shields/schema-pin.js";
 import { readLines } from "./audit/logger.js";
 import { loadConfig } from "./config.js";
+import { parseToml, placeKey, setTomlKeys, tomlList, tomlString, type TomlEdit } from "./util/toml.js";
 import type { HaltwingConfig } from "./types.js";
 
 type Json = Record<string, unknown>;
@@ -19,14 +20,16 @@ export interface SetupTarget {
   /** Shown as the agent's name in the console. */
   agentId: string;
   file: string;
+  /** Codex keeps its settings in TOML instead of JSON. */
+  toml?: boolean;
 }
 
 export interface PlannedServer {
   name: string;
   /** Set for servers that Claude Code keeps per project. */
   project?: string;
-  /** `update`: runs an older copy that an earlier `setup` made. */
-  state: "protect" | "update" | "already" | "remote" | "unprotect";
+  /** `update`: runs an older copy that an earlier `setup` made. `builtin`: the app brings it and writes its entry itself. */
+  state: "protect" | "update" | "already" | "remote" | "unprotect" | "builtin";
   /** What it is pinned under, if that isn't its name. `haltwing unpin` needs it. */
   id?: string;
   /** Set if it gets a new name, because it shared the old one, and so its pinned tools, with another server. */
@@ -104,6 +107,8 @@ export function setupTargets(home = os.homedir()): SetupTarget[] {
     { client: "Claude Desktop", agentId: "claude-desktop", file: path.join(desktop, "claude_desktop_config.json") },
     { client: "Claude Code", agentId: "claude-code", file: path.join(home, ".claude.json") },
     { client: "Cursor", agentId: "cursor", file: path.join(home, ".cursor", "mcp.json") },
+    // Its command line, its app and its extension for editors all read this one.
+    { client: "Codex", agentId: "codex", file: path.join(process.env.CODEX_HOME || path.join(home, ".codex"), "config.toml"), toml: true },
   ].filter((t) => fs.existsSync(t.file));
 }
 
@@ -311,7 +316,7 @@ export function planSetup(targets: SetupTarget[], installed: Installed, undo = f
     let error: string | undefined;
     try {
       before = fs.readFileSync(target.file, "utf8");
-      const value = JSON.parse(before || "{}") as unknown;
+      const value = target.toml ? codexServers(before) : (JSON.parse(before || "{}") as unknown);
       if (isObject(value)) root = value;
       else error = "it isn't a JSON object";
     } catch (err) {
@@ -321,7 +326,7 @@ export function planSetup(targets: SetupTarget[], installed: Installed, undo = f
     for (const { project, servers } of root ? serverGroups(root) : []) {
       for (const [name, value] of Object.entries(servers)) {
         const entry = value as McpServerEntry;
-        if (!isObject(value) || !entry.command) continue;
+        if (!isObject(value) || !entry.command || isBuiltin(target, entry)) continue;
         const split = splitEntry(entry);
         const id = split ? flagOf(entry, "--name") : undefined;
         const agentId = (split && flagOf(entry, "--agent")) || target.agentId;
@@ -373,6 +378,8 @@ export function planSetup(targets: SetupTarget[], installed: Installed, undo = f
           const update = oldCli || oldNode || renamed !== undefined;
           changed ||= update;
           say(update ? "update" : "already", renamed && { renamed });
+        } else if (isBuiltin(target, entry)) {
+          say("builtin");
         } else if (!entry.command) {
           const url = (entry as { url?: unknown }).url;
           const type = (entry as { type?: unknown }).type;
@@ -382,13 +389,18 @@ export function planSetup(targets: SetupTarget[], installed: Installed, undo = f
           const inner = [entry.command, ...(entry.args ?? []).map(String)];
           entry.command = installed.launcher;
           entry.args = [installed.cli, "wrap", "--name", id!, "--agent", target.agentId, "--config", installed.config, "--", ...inner];
+          if (target.toml) waitForPeople(entry);
           changed = true;
           say("protect", id === name ? {} : { id });
         }
       }
     }
-    const after = !changed ? before : ((undo && originalText(root, target, home)) || stringifyLike(before, root));
-    return { target, servers: planned, before, after, pins: copies };
+    try {
+      const after = !changed ? before : target.toml ? withCodexServers(before, root, undo ? home : null) : ((undo && originalText(root, target, home)) || stringifyLike(before, root));
+      return { target, servers: planned, before, after, pins: copies };
+    } catch (err) {
+      return { target, servers: [], before, after: before, error: err instanceof Error ? err.message : String(err), pins: [] };
+    }
   });
 }
 
@@ -426,6 +438,80 @@ export function originalText(undone: Json, { agentId }: SetupTarget, home: strin
   return null;
 }
 
+/**
+ * The ChatGPT app adds servers of its own to the Codex config, from inside itself, and writes their entries again
+ * when it likes. Some also check who starts them.
+ */
+const isBuiltin = (target: SetupTarget, entry: McpServerEntry) => Boolean(target.toml) && /(^|\/)(ChatGPT|Codex)( [\w ]+)?\.app\//.test(String(entry.command ?? ""));
+
+const CODEX_SERVERS = "mcp_servers";
+/** Codex waits this long for a tool if nothing else is set, and a held call waits longer for a person. */
+const CODEX_WAITS_SEC = 60;
+const WAIT_SEC = 120;
+
+function waitForPeople(entry: McpServerEntry): void {
+  const waits = entry as { tool_timeout_sec?: unknown };
+  if (Number(waits.tool_timeout_sec ?? CODEX_WAITS_SEC) < WAIT_SEC) waits.tool_timeout_sec = WAIT_SEC;
+}
+
+/** The servers in a Codex config, in the shape that the other apps use. */
+function codexServers(text: string): Json {
+  const servers = parseToml(text).root[CODEX_SERVERS] ?? {};
+  if (!isObject(servers)) throw new Error(`${CODEX_SERVERS} isn't a table`);
+  for (const [name, entry] of Object.entries(servers)) {
+    if (!isObject(entry)) continue;
+    const { command, args } = entry;
+    const words = args === undefined || (Array.isArray(args) && args.every((a) => typeof a === "string"));
+    if (command !== undefined && (typeof command !== "string" || !words)) throw new Error(`the command of ${JSON.stringify(name)} isn't a text with a list of texts`);
+  }
+  return { mcpServers: servers };
+}
+
+const sameCommand = (a: McpServerEntry, b: McpServerEntry) => JSON.stringify([a.command, a.args ?? []]) === JSON.stringify([b.command, b.args ?? []]);
+
+/** Changes only what is different about the servers. To undo, `home` is where the copies from before are, for how it was written then. */
+function withCodexServers(before: string, wanted: Json, home: string | null): string {
+  const KEYS = ["command", "args", "tool_timeout_sec"] as const;
+  const doc = parseToml(before);
+  const now = doc.root[CODEX_SERVERS] as Record<string, McpServerEntry>;
+  const copies = home === null ? [] : codexCopies(home);
+  const edits: TomlEdit[] = [];
+  for (const [name, entry] of Object.entries(wanted.mcpServers as Record<string, McpServerEntry>)) {
+    if (!isObject(entry) || !entry.command || sameCommand(entry, now[name])) continue;
+    const path = [CODEX_SERVERS, name];
+    const old = copies.find((c) => isObject(c.servers[name]) && sameCommand(c.servers[name] as McpServerEntry, entry));
+    const values = { command: tomlString(String(entry.command)), args: tomlList(((entry.args ?? []) as string[]).map(String)), tool_timeout_sec: String((entry as Json).tool_timeout_sec) };
+    for (const key of KEYS) {
+      if (old) {
+        const place = old.doc.places.get(placeKey(...path, key));
+        edits.push({ path, key, raw: place ? old.text.slice(place.start, place.end) : null });
+      } else if (key !== "tool_timeout_sec" || (home === null && (entry as Json)[key] !== undefined)) edits.push({ path, key, raw: values[key] });
+    }
+  }
+  const after = setTomlKeys(before, doc, edits, ["command", "args"]);
+  // Codex wouldn't start with a broken file, so it is read once more before anything is written.
+  const check = parseToml(after).root[CODEX_SERVERS] as Record<string, McpServerEntry>;
+  for (const [name, entry] of Object.entries(wanted.mcpServers as Record<string, McpServerEntry>)) {
+    if (isObject(entry) && entry.command && !sameCommand(check[name], entry)) throw new Error(`${JSON.stringify(name)} couldn't be changed`);
+  }
+  return after;
+}
+
+/** The copies of the Codex config that `setup` made, the newest first. */
+function codexCopies(home: string) {
+  const backups = path.join(home, "backups");
+  const dirs = fs.existsSync(backups) ? fs.readdirSync(backups).sort().reverse() : [];
+  return dirs.flatMap((dir) => {
+    try {
+      const text = fs.readFileSync(path.join(backups, dir, "codex.toml"), "utf8");
+      return [{ text, doc: parseToml(text), servers: codexServers(text).mcpServers as Json }];
+    } catch {
+      // None in there, or one that can't be read. The servers are restored all the same.
+      return [];
+    }
+  });
+}
+
 /** Each version has its own folder, so after an upgrade the apps would go on starting the old one. */
 function isOlderCopy(word: string, installed: Installed, home: string): boolean {
   const runtime = path.join(home, "runtime");
@@ -447,7 +533,7 @@ export function applyPlan(plan: FilePlan, home = haltwingHome(), now = new Date(
   const { mode } = fs.statSync(file);
   const dir = path.join(home, "backups", now.toISOString().replace(/[:.]/g, "-"));
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const backup = path.join(dir, `${plan.target.agentId}.json`);
+  const backup = path.join(dir, `${plan.target.agentId}.${plan.target.toml ? "toml" : "json"}`);
   fs.writeFileSync(backup, plan.before, { mode: 0o600 });
   const tmp = `${file}.haltwing-${process.pid}`;
   try {

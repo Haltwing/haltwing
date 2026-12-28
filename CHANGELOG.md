@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.6.0
+
+`haltwing setup` now protects the MCP servers in Codex too, and your agent can do the whole setup for you. What gets held, blocked or allowed has not changed.
+
+### How to upgrade
+
+- **If you ran `haltwing setup`:** run `npx haltwing@latest setup`, then restart your AI apps.
+- **Otherwise:** use `haltwing@0.6.0` where you start it, and restart it.
+
+Your config, passcode, pinned tools and audit log carry over.
+
+### New
+
+- **`setup` covers Codex,** in `~/.codex/config.toml` or where `CODEX_HOME` says. It changes only the command of each local server, and leaves your comments and everything else as they were. `setup --undo` puts it back. Servers that the ChatGPT app brings itself are left alone.
+- **It gives you time to answer.** Codex gives up on a call after a minute, and a held call waits up to 110 seconds. So `setup` sets `tool_timeout_sec = 120` for those servers, unless you already have a longer one.
+- **One line for your agent.** Paste this to Claude Code, Codex, Cursor or any agent that can run commands: `Install Haltwing for me: run npx -y haltwing@latest setup --yes, then tell me what I have to do next.` Restarting your apps and approving calls stay with you.
+- The skill for agents no longer asks again if you already told your agent to install Haltwing.
+
 ## 0.5.0
 
 On a Mac with Touch ID you can approve a held call with your finger, without a passcode. What gets held, blocked or allowed has not changed.

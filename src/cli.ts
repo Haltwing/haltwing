@@ -37,7 +37,7 @@ Usage:
       Write a default haltwing.config.json into the current directory.
 
   haltwing setup [folder of a project] [--dry-run] [--yes] [--undo]
-      Protect every local MCP server in Claude Desktop, Claude Code and Cursor.
+      Protect every local MCP server in Claude Desktop, Claude Code, Cursor and Codex.
       After an upgrade, run it again to move them to the new version.
       Shows the changes and asks first, and keeps a copy of each file it edits.
       If the project shares Haltwing rules (.haltwing), it says what they add. It starts nothing of the project.
@@ -115,7 +115,7 @@ function sharedConfig(cmd: string): string | undefined {
 
 /** Creates or changes the passcode. Needs a real terminal, so an agent can't set one by accident. */
 async function setPasscode({ operatorFile, touchId }: HaltwingConfig): Promise<void> {
-  if (!isInteractive()) throw new Error("Run `haltwing passcode` yourself, in a terminal. Your agent should not know the passcode.");
+  if (!isInteractive()) throw new Error("Run `npx haltwing passcode` yourself, in a terminal. Your agent should not know the passcode.");
   const current = new OperatorGate(operatorFile).record();
   if (current && !unlockOperator(current, await ask("Current passcode: ", { hidden: true }))) throw new Error("That isn't the current passcode.");
   const passcode = await ask("New passcode, at least 12 characters: ", { hidden: true });
@@ -238,11 +238,12 @@ function describePlan(plan: FilePlan): void {
     unprotect: "restore      ",
     already: "protected    ",
     remote: "not covered  ",
+    builtin: "left alone   ",
   };
   for (const s of plan.servers) {
     const where = s.project ? `  (${s.project})` : "";
     const here = s.url !== undefined && isLocalAddress(s.url);
-    const why = s.state !== "remote" ? "" : here ? "  runs at an address on this computer. Haltwing may be behind it or not" : "  remote server";
+    const why = s.state === "builtin" ? "  comes with the app" : s.state !== "remote" ? "" : here ? "  runs at an address on this computer. Haltwing may be behind it or not" : "  remote server";
     const now = s.renamed ? `  gets a name of its own: ${s.renamed.to}` : s.id ? `  as ${s.id}` : "";
     console.log(`  ${here ? "not checked  " : label[s.state]}${s.name}${where}${why}${now}`);
   }
@@ -252,7 +253,7 @@ function describePlan(plan: FilePlan): void {
 async function offerPasscode(config: HaltwingConfig): Promise<unknown> {
   if (new OperatorGate(config.operatorFile).record()) return undefined;
   if (!isInteractive()) {
-    console.log("\nStill to do, by you and not your agent: run `haltwing passcode` in a terminal. Until then held calls can only be denied.");
+    console.log("\nStill to do, by you and not your agent: run `npx haltwing passcode` in a terminal. Until then held calls can only be denied.");
     return undefined;
   }
   console.log("\nChoose the passcode you will approve calls with. Don't give it to an agent.");
@@ -308,7 +309,7 @@ async function runSetup(args: string[]): Promise<void> {
   const targets = setupTargets();
   if (targets.length === 0 && !project) {
     if (undo && !args.includes("--dry-run") && removeTouchIdApp()) console.log("Touch ID is off again.");
-    console.log("No Claude Desktop, Claude Code or Cursor config found.");
+    console.log("No Claude Desktop, Claude Code, Cursor or Codex config found.");
     return;
   }
   const history = undo ? undefined : readPinHistory(installedAt().config);
@@ -323,7 +324,8 @@ async function runSetup(args: string[]): Promise<void> {
     process.exitCode = 1;
     console.error(`\n${undo ? "Haltwing was NOT taken out of" : "NOT protected"}, because ${unread.length === 1 ? "this file" : "these files"} can't be read:`);
     for (const { target, error } of unread) console.error(`  ${target.file}\n    ${error}`);
-    console.error("It must be plain JSON in UTF-8, without comments or a comma after the last item. Correct it, then run setup again.");
+    if (unread.some((p) => !p.target.toml)) console.error("It must be plain JSON in UTF-8, without comments or a comma after the last item.");
+    console.error("Correct it, then run setup again.");
   };
   const sayRemote = () => {
     const help = undo ? "" : remoteHelp(plans, installedAt().config);
@@ -416,7 +418,9 @@ async function runSetup(args: string[]): Promise<void> {
   if (undo && unread.length === 0 && failed.size === 0 && removeTouchIdApp()) console.log("\nTouch ID is off again.");
   if (finished.length > 0) {
     const apps = failed.size > 0 ? finished.map((p) => p.target.client).join(" and ") : "the apps above";
-    console.log(`\nRestart ${apps} to finish.` + (undo ? "" : ` ${approve} To take it all out: haltwing setup --undo`));
+    console.log(`\nRestart ${apps} to finish.` + (undo ? "" : ` ${approve} To take it all out: npx haltwing setup --undo`));
+  } else if (!undo && !project && plans.every((p) => !p.error && p.servers.length === 0)) {
+    console.log("\nNone of these apps has an MCP server yet, so there is nothing to protect. After you add one, run setup again.");
   } else if (finger && !hadFinger && !project) console.log(`\nRestart your AI apps to finish. ${approve}`);
   else if (unread.length === 0 && failed.size === 0 && !project) console.log("\nNothing needed changing.");
   if (project) console.log(`\nThis computer is ready for ${project.name}. Open it in your AI app, and restart the app if it is open already. ${approve}`);

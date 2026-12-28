@@ -61,7 +61,7 @@ test("setup protects every local server, and undo puts each file back exactly", 
 
   const done = run("setup", "--yes");
   assert.equal(done.code, 0, done.out);
-  assert.match(done.out, /by you and not your agent: run `haltwing passcode`/);
+  assert.match(done.out, /by you and not your agent: run `npx haltwing passcode`/);
   const [desktop, code, cursor] = files.map(read);
   assert.equal(desktop.theme, "dark");
   assert.equal(code.numStartups, 7);
@@ -283,14 +283,14 @@ test("without Touch ID, with the setting off or when the app can't be made, setu
   const { home, write, run, env } = fakeHome(t);
   oneServer(write);
   const mac = fakeMac(home, env, "false");
-  assert.match(run("setup", "--yes").out, /run `haltwing passcode` in a terminal/);
+  assert.match(run("setup", "--yes").out, /run `npx haltwing passcode` in a terminal/);
 
   mac.tool("osascript", "echo true");
   mac.tool("codesign", "echo no such thing >&2; exit 1");
   const failed = run("setup", "--yes");
   assert.equal(failed.code, 0, failed.out);
   assert.match(failed.out, /couldn't be turned on.*no such thing/s);
-  assert.match(failed.out, /run `haltwing passcode` in a terminal/);
+  assert.match(failed.out, /run `npx haltwing passcode` in a terminal/);
   assert.deepEqual(fs.readdirSync(path.dirname(mac.app)), [], "nothing half made is left");
 
   mac.tool("codesign", "exit 0");
@@ -298,7 +298,7 @@ test("without Touch ID, with the setting off or when the app can't be made, setu
   fs.writeFileSync(config, JSON.stringify({ ...read(config), touchId: false }));
   const off = run("setup", "--yes");
   assert.match(off.out, /Touch ID stays off, because of "touchId": false/);
-  assert.match(off.out, /run `haltwing passcode` in a terminal/);
+  assert.match(off.out, /run `npx haltwing passcode` in a terminal/);
   assert.ok(!fs.existsSync(mac.app));
   fs.writeFileSync(config, JSON.stringify({ ...read(config), touchId: "no" }));
   assert.match(run("setup", "--yes").out, /touchId must be true or false/);
