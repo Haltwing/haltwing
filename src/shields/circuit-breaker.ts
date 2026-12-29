@@ -273,7 +273,11 @@ export class CircuitBreakerShield {
     }
   }
 
+  /** Called when a kill was lifted, here or elsewhere. */
+  public onReset: () => void = () => {};
+
   private forgetTrips(): void {
+    this.onReset();
     this.errorTimestamps.length = 0;
     this.failureTimestamps.length = 0;
     this.pausedUntil = 0;

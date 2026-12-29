@@ -34,10 +34,12 @@ test("every default rule has help with the real target in it", () => {
     ["block-destructive-sql", "query_db", { sql: "DELETE FROM users" }, DANGER, 'Deletes every row in the "users" table.', /^No\./],
     ["block-destructive-sql", "query_db", { sql: "DELETE FROM users WHERE 1=1;" }, DANGER, 'Deletes every row in the "users" table.', /^No\./],
     ["block-destructive-sql", "query_db", { sql: "ALTER TABLE users DROP COLUMN email" }, DANGER, 'Deletes the "email" column of the "users" table, with everything in it.', /^No\./],
-    ["block-destructive-sql", "query_db", { sql: "ALTER TABLE users ADD COLUMN age int" }, CHECK, 'Changes how the "users" table is built.', /can't tell/],
+    ["block-destructive-sql", "query_db", { sql: "ALTER TABLE users RENAME COLUMN age TO years" }, CHECK, 'Changes how the "users" table is built.', /can't tell/],
     ["approve-sql-truncate", "query_db", { sql: "TRUNCATE orders" }, DANGER, 'Deletes every row in the "orders" table.', /^No\./],
     ["approve-sql-other", "query_db", { sql: "DROP USER bob" }, DANGER, 'Deletes the "bob" database user. Whatever logs in with it stops working.', /^No\./],
     ["approve-sql-other", "query_db", { sql: "DROP VIEW totals" }, CHECK, 'Deletes the "totals" view. A view is a saved search. The tables behind it aren\'t in this statement.', /^Yes, if/],
+    ["approve-sql-wide", "query_db", { sql: "DELETE FROM users WHERE email LIKE '%test%'" }, DANGER, 'Deletes every row in the "users" table that a text search finds. That can be more than you meant.', /^No\./],
+    ["approve-sql-wide", "query_db", { sql: "UPDATE users SET plan = 'free'" }, DANGER, 'Overwrites something in every row of the "users" table.', /^No\./],
     ["block-shell-wipe", "bash", { command: "rm -rf /" }, DANGER, "Deletes everything on this computer that it can reach.", /^No\./],
     ["block-shell-wipe", "bash", { command: "rm -rf /tmp/build" }, DANGER, 'Deletes "/tmp/build" and everything in it.', /^No\./],
     ["approve-wide-delete", "bash", { command: "rm -r ~" }, DANGER, "Deletes everything in your home folder: documents, photos, projects and settings.", /^No\./],
@@ -47,7 +49,7 @@ test("every default rule has help with the real target in it", () => {
     ["approve-ssh-key-use", "bash", { command: "ssh -i ~/.ssh/id_ed25519 me@host ls" }, DANGER, 'Logs in to another computer with your private SSH key "id_ed25519".', /other computer/],
     ["approve-ssh-key-use", "bash", { command: "cp -r ~/.ssh /tmp/x" }, DANGER, "Copies your .ssh folder, which holds your private keys, to another place.", /^No\./],
     ["approve-ssh-key-use", "bash", { command: "ssh-keygen -t ed25519 -f ~/.ssh/deploy" }, DANGER, 'Makes or changes the SSH key "deploy".', /^No, if/],
-    ["approve-env-mention", "create_issue", { body: "Put it in .env.local please" }, CHECK, 'Mentions a ".env.local" file. Such files hold passwords and keys. Haltwing can\'t tell if this reads it.', /can't tell/],
+    ["approve-env-mention", "run_python", { note: "Put it in .env.local please" }, CHECK, 'Mentions a ".env.local" file. Such files hold passwords and keys. Haltwing can\'t tell if this reads it.', /can't tell/],
     ["approve-destructive-tool", "delete_user", { user_id: 42 }, DANGER, 'Going by its name, this deletes a user: "42".', /can't be undone/],
     ["approve-destructive-tool", "deleteDBCluster", {}, DANGER, "Going by its name, this deletes a db cluster.", /can't be undone/],
     ["approve-destructive-tool", "r2_bucket_delete", { name: "photos" }, DANGER, 'Going by its name, this deletes an r2 bucket: "photos".', /can't be undone/],
@@ -56,7 +58,7 @@ test("every default rule has help with the real target in it", () => {
     ["approve-money-movement", "create_refund", { charge: "ch_1", amount: 4200, currency: "usd" }, DANGER, 'Going by its name, this gives money back to a customer. The amount in the call is "4200 usd". Some tools count in cents.', /^No\./],
     ["approve-money-movement", "create_refund", { charge: "ch_1" }, DANGER, "Going by its name, this gives money back to a customer. No amount is given, so it may be all of it.", /^No\./],
     ["approve-money-movement", "create_payout", {}, DANGER, "Going by its name, this pays money out.", /^No\./],
-    ["approve-money-movement", "list_invoices", {}, CHECK, "Going by its name, this only looks something up about payments. Haltwing can't see what the tool really does.", /can't tell/],
+    ["approve-money-movement", "get_refund", {}, CHECK, "Going by its name, this only looks something up about payments. Haltwing can't see what the tool really does.", /can't tell/],
     ["approve-money-movement", "transfer_repository", {}, CHECK, "Going by its name, this hands something over: money, a file or who owns something.", /can't tell/],
     ["approve-bulk-outbound", "send_email", { to: "ann@example.com", body: "hi" }, CHECK, 'Going by its name, this sends an email to "ann@example.com".', /^No\./],
     ["approve-bulk-outbound", "send_sms", { to: ["+15550100000", "+15550100001"] }, CHECK, "Going by its name, this sends a text message to 2 addresses.", /^No\./],
@@ -97,10 +99,10 @@ test("comments, quotes and other statements don't make a call look milder", () =
     assert.equal(h.verdict, DANGER, text);
     assert.match(h.does, users, text);
   }
-  for (const text of ["DROP VIEW v; DROP TABLE users", "DROP TABLE users; SELECT 1", "ALTER TABLE a ADD b int; UPDATE users SET admin = true"]) {
+  for (const text of ["DROP VIEW v; DROP TABLE users", "DROP TABLE users; SELECT 1", "ALTER TABLE a RENAME TO b; UPDATE users SET admin = true"]) {
     assert.match(sql(text).more ?? "", /isn't all of it/, text);
   }
-  assert.match(sql("ALTER TABLE a ADD b int; UPDATE users SET admin = true").does, /Overwrites something in every row of the "users" table/);
+  assert.match(sql("ALTER TABLE a RENAME TO b; UPDATE users SET admin = true").does, /Overwrites something in every row of the "users" table/);
   // Behind a comment that never ends, only the rule is known.
   const unreadable = sql(`DROP --${"x".repeat(600)}`);
   assert.equal(unreadable.verdict, DANGER);
@@ -115,7 +117,7 @@ test("comments, quotes and other statements don't make a call look milder", () =
 
 test("words that may never run aren't said to run", () => {
   for (const [tool, args] of [
-    ["create_issue", { body: "Should we DROP TABLE users soon?" }], ["query_db", { sql: "INSERT INTO notes (t) VALUES ('how to DROP TABLE users')" }],
+    ["ask_someone", { body: "Should we DROP TABLE users soon?" }], ["query_db", { sql: "INSERT INTO notes (t) VALUES ('how to DROP TABLE users')" }],
     ["note", { text: "never run rm -r ~ here" }],
   ] as const) {
     const h = help(tool, args);

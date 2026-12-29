@@ -94,6 +94,9 @@ async function open(t: TestContext, ui: AirlockServerHandle, { lessMotion = fals
   const at = (left: number, top: number) => () => ({ left, top, width: 90 });
   add("relock", root, at(700, 0));
   add("kill-btn", root, at(900, 0)).text = "Stop all agents";
+  const passes = add("passes");
+  add("passes-text", passes);
+  add("ask-again", passes, at(300, 0)).text = "Ask again";
   const banner = add("killed");
   add("kill-reason", banner);
   const ask = add("reset-ask", banner);
@@ -194,7 +197,7 @@ async function start(t: TestContext, overrides: Partial<HaltwingConfig> = {}, wi
   if (withPasscode) saveOperatorRecord(config.operatorFile, RECORD);
   const s = stdio(config);
   const { airlock, circuit, audit, operator } = s.proxy;
-  const ui = await startAirlockServer({ port: 0, airlock, circuit, audit, operator });
+  const ui = await startAirlockServer({ port: 0, airlock, circuit, audit, operator, serverId: "s" });
   t.after(() => { airlock.stop(); return ui.close().catch(() => {}); });
   let id = 0;
   const hold = async () => {
@@ -854,4 +857,19 @@ test("with the lid closed the page says why, and takes the passcode as before", 
   await other.refresh();
   assert.match(other.text("lock-text"), /set a passcode in your own terminal/);
   assert.equal(other.el("lock-command").hidden, false);
+});
+
+test("the page says which server doesn't ask for now, and one button makes it ask again", async (t) => {
+  const x = await start(t);
+  const page = await open(t, x.ui);
+  assert.equal(page.el("passes").hidden, true);
+  x.proxy.airlock.trust.givePass();
+  await page.refresh();
+  assert.equal(page.el("passes").hidden, false);
+  assert.match(page.text("passes-text"), /doesn't ask until .*\d/);
+  page.wait(1000);
+  await page.press(page.where("Ask again"));
+  await until("the end of it", () => x.proxy.airlock.trust.passUntil() === null);
+  await page.refresh();
+  assert.equal(page.el("passes").hidden, true);
 });

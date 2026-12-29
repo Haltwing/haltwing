@@ -147,6 +147,13 @@ const SQL_READERS: Array<[RegExp, SqlReader]> = [
   [sql(`DELETE FROM (?:ONLY )?(${SQL_NAME})${REST}`), ([, raw, rest]) => {
     const name = sqlName(raw);
     const some = /\b(WHERE|LIMIT|USING|JOIN)\b/i.test(rest) && !/^ WHERE (1 ?= ?1|TRUE) ?$/i.test(rest);
+    if (some && /\b(I?LIKE|RLIKE|REGEXP|SIMILAR TO)\b| !?~/i.test(rest)) {
+      return {
+        danger: true, rank: 62, undo: ONLY_BACKUP, label: label("DELETE FROM", name),
+        does: `Deletes every row in ${the("table", name)} that a text search finds. That can be more than you meant.`,
+        approveIf: `you know which rows it finds, ${HAS_BACKUP}`,
+      };
+    }
     return {
       danger: true, rank: some ? 60 : 84, undo: ONLY_BACKUP, label: label("DELETE FROM", name),
       does: some ? `Deletes rows from ${the("table", name)}. Which ones depends on the call below.` : `Deletes every row in ${the("table", name)}.`,
@@ -331,7 +338,7 @@ const PLAIN_SELECT = new RegExp(
   `\\s{1,9}WHERE\\s{1,9}${CONDITION}(?:\\s{1,9}(?:AND|OR)\\s{1,9}${CONDITION}){0,10}(?:\\s{1,9}ORDER\\s{1,9}BY\\s{1,9}${COLUMN}(?:\\s{1,9}(?:ASC|DESC))?)?(?:\\s{1,9}LIMIT\\s{1,9}\\d{1,9})?\\s*;?\\s*$`, "i",
 );
 const RUNS_ONE_QUERY = /^((run|execute|exec|read|pg|postgres|mysql|sqlite)_)?(sql|query|select)(_(db|database|sql|query))?$|^(db|database)_query$/i;
-const SQL_RULES = ["block-destructive-sql", "approve-sql-truncate", "approve-sql-other"];
+const SQL_RULES = ["block-destructive-sql", "approve-sql-truncate", "approve-sql-other", "approve-sql-wide"];
 
 /** The one kind of held call that surely changes nothing: a plain search for a text that has risky words in it. */
 function plainSearch({ toolName, args, rules }: HeldCall): Finding | null {

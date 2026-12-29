@@ -4,6 +4,7 @@ import { neverReached, type DecisionHelp } from "./explain.js";
 import { cutText, showHidden } from "./policy.js";
 import { TelegramApprovalBridge } from "./telegram.js";
 import { TouchId } from "./touch-id.js";
+import { Trust } from "./trust.js";
 
 interface Waiter {
   approval: PendingApproval;
@@ -12,6 +13,8 @@ interface Waiter {
   resolve: (status: ApprovalStatus) => void;
   timer: NodeJS.Timeout;
   expiresAtMs: number;
+  /** Whether a person may turn off asking for calls like this one. */
+  canPass: boolean;
 }
 
 /** Slack reads these characters as formatting, links and mentions. */
@@ -48,6 +51,9 @@ export class ApprovalAirlock {
   private readonly telegram?: TelegramApprovalBridge;
   /** Asks for a finger, where that is on. */
   public readonly touchId: TouchId;
+  /** What a person already said yes to. */
+  public readonly trust = new Trust();
+  private readonly onPass: (until: number) => void;
 
   constructor(options: {
     timeoutMs: number;
@@ -60,6 +66,8 @@ export class ApprovalAirlock {
     isKilled?: () => boolean;
     /** Called once for every held call, however it ended. */
     onSettled?: (approval: PendingApproval) => void;
+    /** Called when a person turned off asking for a while. */
+    onPass?: (until: number) => void;
     touchId?: TouchId;
   }) {
     this.timeoutMs = options.timeoutMs;
@@ -68,8 +76,10 @@ export class ApprovalAirlock {
     this.onKill = options.onKill;
     this.isKilled = options.isKilled ?? (() => false);
     this.onSettled = options.onSettled ?? (() => {});
+    this.onPass = options.onPass ?? (() => {});
     this.touchId = options.touchId ?? new TouchId(false);
-    this.touchId.onDecision = (id, decision) => void this.decide(id, decision, "operator:touch-id");
+    this.touchId.onDecision = (id, decision, how) => void this.decide(id, decision, `operator:${how}`);
+    this.touchId.onPass = () => this.givePass();
     this.touchId.pageUrl = () => this.airlockBaseUrl;
     this.touchId.isKilled = this.isKilled;
     if (options.telegramBotToken && options.telegramChatId) {
@@ -117,7 +127,7 @@ export class ApprovalAirlock {
   public askTouchId(id: string): boolean {
     this.expireOverdue();
     const waiter = this.waiters.get(id);
-    if (waiter) this.touchId.ask(waiter.approval, waiter.wholeCall, true);
+    if (waiter) this.touchId.ask(waiter.approval, waiter.wholeCall, { asked: true });
     return waiter !== undefined;
   }
 
@@ -148,10 +158,13 @@ export class ApprovalAirlock {
     severity: RuleSeverity;
     wholeCall?: string;
     help?: DecisionHelp;
+    canPass?: boolean;
+    /** This server has been asking often, so its popup offers to stop that. */
+    offerPass?: boolean;
     /** Aborted when whoever made the call stops waiting for it. */
     signal?: AbortSignal;
   }): Promise<{ approval: PendingApproval; decision: ApprovalStatus }> {
-    const { signal, wholeCall = params.redactedArgs, ...call } = params;
+    const { signal, wholeCall = params.redactedArgs, canPass = false, offerPass = false, ...call } = params;
     const id = `apr_${crypto.randomBytes(6).toString("hex")}`;
     const now = Date.now();
     const approval: PendingApproval = {
@@ -164,7 +177,7 @@ export class ApprovalAirlock {
 
     const decisionPromise = new Promise<ApprovalStatus>((resolve) => {
       const timer = setTimeout(() => this.expire(id), this.timeoutMs);
-      this.waiters.set(id, { approval, wholeCall, resolve, timer, expiresAtMs: now + this.timeoutMs });
+      this.waiters.set(id, { approval, wholeCall, resolve, timer, expiresAtMs: now + this.timeoutMs, canPass });
     });
     const onAbort = () => void this.settle(id, "denied", "system:client-gone");
     if (signal?.aborted) onAbort();
@@ -176,7 +189,7 @@ export class ApprovalAirlock {
     if (this.telegram) {
       void this.telegram.sendApprovalCard(approval);
     }
-    if (!signal?.aborted) this.touchId.ask(approval, wholeCall);
+    if (!signal?.aborted) this.touchId.ask(approval, wholeCall, { offerPass: offerPass && canPass });
 
     const decision = await decisionPromise;
     signal?.removeEventListener("abort", onAbort);
@@ -196,6 +209,14 @@ export class ApprovalAirlock {
     if (!this.waiters.has(id)) return null;
     if (decision === "approved" && this.isKilled()) return null;
     return this.settle(id, decision, decidedBy);
+  }
+
+  /** A person said that this server needn't ask for a while. That answers what it asks now, too. */
+  private givePass(): void {
+    if (this.isKilled()) return;
+    this.expireOverdue();
+    this.onPass(this.trust.givePass());
+    for (const [id, { canPass }] of [...this.waiters]) if (canPass) this.decide(id, "approved", "operator:pass");
   }
 
   /** Every held call ends here, exactly once. */

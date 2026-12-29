@@ -44,6 +44,9 @@ function callText(args: string): string {
   return args;
 }
 
+/** Whether the popup shows every word of the call. */
+const showsAll = (wholeCall: string) => oneLine(callText(wholeCall)).length <= MAX_CALL;
+
 /**
  * macOS puts "Haltwing is trying to" in front, and a full stop after it. What the agent wrote is between curly quotes, on a
  * line of its own, and always starts at the start.
@@ -160,15 +163,26 @@ interface Waiting {
   reason: string;
   /** Someone pressed the button for it in the dashboard. */
   asked: boolean;
+  /** Instead of the way to the dashboard, the popup has a button to stop asking. */
+  offerPass: boolean;
+  /** There is no finger to be had, so it asks for the password of this Mac. */
+  passwordToo: boolean;
 }
+
+/** What a person agrees to when they turn off asking. macOS puts "Haltwing is trying to" in front. */
+export const passText = ({ agentId, serverId }: Pick<PendingApproval, "agentId" | "serverId">) =>
+  `stop asking about ${nameText(serverId)} for 1 hour.\n\nWhatever ${nameText(agentId)} does there in that time goes through, also deleting things. ` +
+  "Money still asks, and what Haltwing always blocks stays blocked"
 
 /**
  * Asks for a finger in front of whatever the person is doing. A call is only approved if macOS says that the finger
- * matched. Anything else but Deny leaves it held, for the dashboard, Slack or Telegram.
+ * matched, or the password of this Mac when there is no finger to be had. Anything else but Deny leaves it held, for the dashboard, Slack or Telegram.
  */
 export class TouchId {
   private readonly queue: Waiting[] = [];
   private current?: { id: string; child?: ChildProcess };
+  /** The call whose popup is being replaced by the question whether to stop asking. */
+  private offering?: string;
   private timer?: NodeJS.Timeout;
   /**
    * What the app was when this process started. Like the passcode it is fixed from then on, so that an app
@@ -180,7 +194,8 @@ export class TouchId {
   /** Why no popup can be shown, in words. */
   public problem: string | null = null;
   /** Set by the Airlock that holds the calls. */
-  public onDecision: (id: string, decision: "approved" | "denied") => void = () => {};
+  public onDecision: (id: string, decision: "approved" | "denied", how: "touch-id" | "mac-password") => void = () => {};
+  public onPass: () => void = () => {};
   public pageUrl: () => string = () => "";
   public isKilled: () => boolean = () => false;
 
@@ -212,7 +227,12 @@ export class TouchId {
     if (!this.on || this.current || performance.now() - this.checkedAt < 15_000) return;
     this.checkedAt = performance.now();
     if (!this.unchanged()) return;
-    void runApp(touchIdApp(), { HW_CHECK: "1" }, 10_000).answer.then(({ answer, code }) => this.trouble(answer === "available" ? null : whyNot(code)));
+    const available = async (env: Record<string, string>) => (await runApp(touchIdApp(), { HW_CHECK: "1", ...env }, 10_000).answer);
+    void (async () => {
+      const finger = await available({});
+      const ok = finger.answer === "available" || (await available({ HW_PASSWORD_TOO: "1" })).answer === "available";
+      this.trouble(ok ? null : whyNot(finger.code));
+    })();
   }
 
   private unchanged(): boolean {
@@ -242,7 +262,8 @@ export class TouchId {
       this.current = undefined;
       const result = { ...said, answer: (ANSWERS.includes(said.answer) ? said.answer : "closed") as Answer };
       endTurn(id, result.answer !== "unavailable");
-      if (result.answer === "unavailable") this.trouble(whyNot(said.code));
+      // Without a finger, the password is next.
+      if (result.answer === "unavailable") passwordToo && this.trouble(whyNot(said.code));
       else if (result.answer !== "closed") this.trouble(null);
       return result;
     });
@@ -251,10 +272,11 @@ export class TouchId {
   // ---- Held calls
 
   /** `asked` if a person pressed the button for it, and not just because it was held. */
-  public ask(approval: PendingApproval, wholeCall: string, asked = false): void {
-    if (!this.on || this.closed || this.current?.id === approval.id) return;
+  public ask(approval: PendingApproval, wholeCall: string, { asked = false, offerPass = false } = {}): void {
+    if (!this.on || this.closed || this.current?.id === approval.id || this.offering === approval.id) return;
     this.drop(approval.id);
-    const waiting = { approval, reason: popupText(approval, wholeCall), asked };
+    // A call that is too long for the popup needs the button that shows all of it.
+    const waiting = { approval, reason: popupText(approval, wholeCall), asked, offerPass: offerPass && showsAll(wholeCall), passwordToo: false };
     if (asked) this.queue.unshift(waiting);
     else this.queue.push(waiting);
     this.next();
@@ -263,13 +285,15 @@ export class TouchId {
   /** The call was decided elsewhere, or its time is up. */
   public close(id: string): void {
     this.drop(id);
-    if (this.current?.id === id) this.current.child?.kill("SIGKILL");
+    if (this.current?.id === id || this.offering === id) this.current?.child?.kill("SIGKILL");
+    if (this.offering === id) this.offering = undefined;
   }
 
   public stop(): void {
     this.closed = true;
     clearTimeout(this.timer);
     this.queue.length = 0;
+    this.offering = undefined;
     this.current?.child?.kill("SIGKILL");
   }
 
@@ -284,10 +308,12 @@ export class TouchId {
     // Nothing can be approved then, so nothing asks for it either.
     if (this.queue.length > 0 && this.isKilled()) this.queue.length = 0;
     const next = this.queue[0];
-    if (!next || this.current) return;
-    const { approval, reason, asked } = next;
+    if (!next || this.current || this.offering) return;
+    const { approval, reason, asked, offerPass, passwordToo } = next;
     const left = Date.parse(approval.expiresAt) - Date.now();
-    const shown = this.show(approval.id, { reason, no: "Deny", other: "See the whole call", ms: Math.max(0, left) }, asked ? ASKED_A_MINUTE : POPUPS_A_MINUTE);
+    // Where macOS takes a password too, its own button for that is in the place of the other one.
+    const other = passwordToo ? undefined : offerPass ? "Don't ask for 1 hour" : "See the whole call";
+    const shown = this.show(approval.id, { reason, no: "Deny", other, passwordToo, ms: Math.max(0, left) }, asked ? ASKED_A_MINUTE : POPUPS_A_MINUTE);
     if (shown === "wait") {
       this.timer = setTimeout(() => this.next(), LOOK_MS);
       return;
@@ -299,13 +325,27 @@ export class TouchId {
     }
     approval.touchId = "asking";
     const killed = setInterval(() => { if (this.isKilled()) this.close(approval.id); }, LOOK_MS);
-    void shown.then(({ answer }) => {
+    void shown.then(async ({ answer }) => {
+      if (answer === "open" && offerPass && approval.status === "pending") await this.askForPass(next);
       clearInterval(killed);
       delete approval.touchId;
-      if (answer === "approved" || answer === "denied") this.onDecision(approval.id, answer);
-      else if (answer === "open") this.openPage(this.pageUrl());
+      if (answer === "approved" || answer === "denied") this.onDecision(approval.id, answer, passwordToo ? "mac-password" : "touch-id");
+      else if (answer === "open" && !offerPass) this.openPage(this.pageUrl());
+      else if (answer === "unavailable" && !passwordToo && approval.status === "pending" && this.unchanged()) this.queue.unshift({ ...next, passwordToo: true });
       this.next();
     });
+  }
+
+  /** The button alone isn't a yes. This asks for the finger, and says what it is for. After a no, the call asks again. */
+  private async askForPass(waiting: Waiting): Promise<void> {
+    const { approval } = waiting;
+    this.offering = approval.id;
+    const agreed = await this.person(passText(approval), "Cancel").then(() => true, () => false);
+    const still = this.offering === approval.id;
+    this.offering = undefined;
+    if (!still || this.closed) return;
+    if (agreed && !this.isKilled()) this.onPass();
+    else if (approval.status === "pending") this.queue.unshift({ ...waiting, offerPass: false });
   }
 
   // ---- What only a person may do

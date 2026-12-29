@@ -17,12 +17,20 @@ const STATEMENT_END = r`(${BLANK}{0,20}(;|$)|${HIDES})`;
 const NAME = r`[\w."\x60\[\]]{1,200}`;
 // A condition that is always true is none.
 const ALWAYS = r`${GAP}WHERE${GAP}(1\s{0,9}=\s{0,9}1|TRUE)`;
-const DESTRUCTIVE_SQL = r`(\b(DROP${GAP}(TABLE|DATABASE|SCHEMA)|(TRUNCATE|ALTER)${GAP}TABLE|DELETE${GAP}FROM${GAP}${NAME}(${ALWAYS})?${STATEMENT_END}|(DROP|TRUNCATE|ALTER|DELETE${GAP}FROM)${HIDES}|DELETE${TOO_MANY})|"sql"\s*:\s*"\s*TRUNCATE${GAP}${NAME})`;
+// Adding to a table loses nothing. After a comma only another ADD or a number may follow, so nothing else can ride along.
+// In the JSON text a line break is the two characters \n, and a quote has a \ in front.
+const SOFT_GAP = r`(?:\s|\\[nrt]){1,20}`;
+const ONLY_ADDS = r`${SOFT_GAP}(IF${SOFT_GAP}EXISTS${SOFT_GAP})?(ONLY${SOFT_GAP})?[\w."\x60\[\]\\]{1,200}?${SOFT_GAP}ADD\b(?![^;]{0,2000}\b(DROP|ALTER|RENAME|MODIFY|CHANGE|TRUNCATE|REMOVE|DISCARD|EXCHANGE|DELETE)\b)([^;,]|,(?=(?:\s|\\[nrt]){0,20}(ADD\b|\d))){1,2000}(;|$|"\s{0,5}[,}])`;
+const DESTRUCTIVE_SQL = r`(\b(DROP${GAP}(TABLE|DATABASE|SCHEMA)|TRUNCATE${GAP}TABLE|ALTER${GAP}TABLE(?!${ONLY_ADDS})|DELETE${GAP}FROM${GAP}${NAME}(${ALWAYS})?${STATEMENT_END}|(DROP|TRUNCATE|ALTER|DELETE${GAP}FROM)${HIDES}|DELETE${TOO_MANY})|"sql"\s*:\s*"\s*TRUNCATE${GAP}${NAME})`;
 // Without the word TABLE it could be plain English, so this one is only for tools that run SQL, and for a whole statement.
 const SQL_TOOL = r`^(?!.*(search|docs)).*(sql|quer|exec|migrat|db|database|statement)`;
 const TABLES = r`(ONLY${GAP})?${NAME}(\s*\*)?(\s*,\s*(ONLY${GAP})?${NAME}(\s*\*)?){0,50}`;
 const TRUNCATE = r`(^|;|\*/|\n)[^\S\n]*TRUNCATE(${HIDES}|${GAP}${TABLES}(${GAP}(RESTART|CONTINUE)${GAP}IDENTITY)?(${GAP}(CASCADE|RESTRICT))?${STATEMENT_END})`;
 const OTHER_SQL = r`(^|[;\n"']|\*/)[^\S\n]*(DROP${GAP}(MATERIALIZED${GAP})?(VIEW|USER|ROLE)${GAP}[\w"'\x60\[]|(DROP|TRUNCATE|ALTER|DELETE(${GAP}FROM)?)${BLANK}{0,20}--[^\n]{501})`;
+// The mistakes that look fine at a glance: deleting whatever a search finds (LIKE '%test%' finds Testa too), and changing every row
+// because the WHERE is missing. Deleting by id, by date or by status goes through.
+const GUESS = r`(?:\b(?:I?LIKE|RLIKE|REGEXP|SIMILAR${GAP}TO)\b|\s!?~)`;
+const WIDE_SQL = r`(\bDELETE${GAP}FROM${GAP}(ONLY${GAP})?${NAME}(?=\s|/)(?=[^;]{0,2000}?${GUESS})|(^|[;\n")]|\*/)[^\S\n]*UPDATE${GAP}(ONLY${GAP})?${NAME}(${GAP}(AS${GAP})?\w{1,60})?${GAP}SET\b(?![^;]{0,4000}\b(WHERE|LIMIT)\b))`;
 const FLAGS = r`(-\S{0,100}\s+){0,20}`;
 // The home folder itself, or everything in it. A folder in it is fine.
 const HOME = r`(~|\$HOME(?!\w)|\$\{HOME\})["'\\]{0,3}(/["'\\]{0,3}[.*]{0,3})?["'\\]{0,3}(?=[\s;&|)]|$)`;
@@ -46,8 +54,19 @@ const SSH_KEY = r`\.ssh(?<!${NAMED_AFTER_FLAG})${KEY_IN_IT}`;
 const SSH_KEY_NAMED = r`\.ssh(?<=${NAMED_AFTER_FLAG})${KEY_IN_IT}`;
 // As the thing that is copied. As the place to copy to it is fine.
 const SSH_FOLDER_COPIED = r`\b(cp|scp|rsync|mv|ditto)\s+${FLAGS}["'\\]{0,3}[^\s;|&"']{0,200}\.ssh["'/\\]{0,5}\s+[^\s;&|#]`;
-const SECRET_FILE = r`(${SSH_KEY}|\.aws/credentials|^(\S*|([a-z]:|~|\.{1,2}|file://)?[/\\][^\n]*)(?<!${MAYBE_CODE})${ENV_FILE}[\w./\\-]{0,100}\s{0,10}$|"(cmd|command|commands|script|args|argv|shell|exec|run|bash)"\s*:\s*(\[[^\]]{0,1000})?"([^"\\]|\\.){0,10000}(?<!${MAYBE_CODE})${ENV_FILE})`;
+// `cp .env.example .env` shows no key to anyone. It can replace a real .env, so a person still decides.
+const FROM_EXAMPLE = r`\bcp\s{1,5}(-[ni]\s{1,5})?[\w./-]{0,100}\.env\.(example|sample|template|dist)\s{1,5}[\w./-]{0,100}`;
+const SECRET_FILE = r`(${SSH_KEY}|\.aws/credentials|^(\S*|([a-z]:|~|\.{1,2}|file://)?[/\\][^\n]*)(?<!${MAYBE_CODE})${ENV_FILE}[\w./\\-]{0,100}\s{0,10}$|"(cmd|command|commands|script|args|argv|shell|exec|run|bash)"\s*:\s*(\[[^\]]{0,1000})?"([^"\\]|\\.){0,10000}(?<!${MAYBE_CODE})(?<!${FROM_EXAMPLE})${ENV_FILE})`;
 const ENV_MENTION = r`((?<![\w?])${ENV_FILE}|[/\\][\w.-]{0,100}${ENV_FILE}|(?<!${IN_CODE})${ENV_FILE}(?!${READS_FIELD}))`;
+
+// Tools that only write text for people: a pull request that is called "Drop table support" drops nothing.
+const TALKS = "^(?:github[^a-z0-9])?(?:create|open|update|add|edit|write|reply)[^a-z0-9]?(?:to[^a-z0-9]?)?(?:pull[^a-z0-9]?request|issue|(?:issue|review|pull[^a-z0-9]?request)[^a-z0-9]?comment|comment|review)$";
+// A migration file with DROP TABLE in it drops nothing until something runs it. A README may say ".env". The file .env itself is SECRET_FILE, whichever tool it is.
+const WRITES_FILE = "^(?:write|create|edit)[^a-z0-9]?(?:text[^a-z0-9]?)?files?$";
+// Text that only talks about ".env" reads nothing, so tools for messages, notes and the like don't ask. Any other tool might read it.
+const ONLY_TEXT = "(?!.*(?:run|exec|shell|bash|terminal|command|cmd|script|python|node|code|eval|repl|console|sandbox|process|file|query|sql)).*(?:message|comment|issue|e?mail|chat|reply|review|ticket|task|memory|draft|page|search|note(?!book)|docs?(?![a-z])|document)";
+// "get_refund" can mean "make one", so that one asks.
+const ONLY_LISTS = "^(?:[a-z0-9]+[^a-z0-9]+)?(?:list|search|retrieve|fetch|count|read|view|show|describe|find|lookup|get(?![^a-z0-9]?(?:refund|payout)))(?!.*(?:creat|send|pay(?!ment|out)|updat|make|issue|process|approv|cancel|delet|final|void|captur|and))";
 
 /** Between two words of a tool's name. `deleteUser` is read as `delete_User` too. */
 const SEP = "[^a-z0-9]+";
@@ -97,8 +116,8 @@ export const DEFAULT_CONFIG: HaltwingConfig = {
     {
       id: "block-destructive-sql",
       action: "require_approval",
-      description: "Hold destructive SQL (DROP, TRUNCATE, ALTER, unbounded DELETE) at the Airlock",
-      toolPattern: ".*",
+      description: "Hold destructive SQL (DROP, TRUNCATE, ALTER that does more than add, unbounded DELETE) at the Airlock",
+      toolPattern: `^(?!${TALKS}|${WRITES_FILE})`,
       argPattern: DESTRUCTIVE_SQL,
       severity: "critical",
     },
@@ -117,6 +136,14 @@ export const DEFAULT_CONFIG: HaltwingConfig = {
       toolPattern: SQL_TOOL,
       argPattern: OTHER_SQL,
       severity: "critical",
+    },
+    {
+      id: "approve-sql-wide",
+      action: "require_approval",
+      description: "Hold a DELETE that picks rows by searching text (LIKE), and an UPDATE without a WHERE, in tools that run SQL",
+      toolPattern: SQL_TOOL,
+      argPattern: WIDE_SQL,
+      severity: "high",
     },
     {
       id: "block-shell-wipe",
@@ -153,8 +180,8 @@ export const DEFAULT_CONFIG: HaltwingConfig = {
     {
       id: "approve-env-mention",
       action: "require_approval",
-      description: "Require human approval when text mentions a .env file, in case it is a way to read it",
-      toolPattern: ".*",
+      description: "Require human approval when a call mentions a .env file, in case it is a way to read it. Messages, notes and the like may",
+      toolPattern: `^(?!${TALKS}|${WRITES_FILE}|${ONLY_TEXT})`,
       argPattern: ENV_MENTION,
       severity: "medium",
     },
@@ -169,7 +196,7 @@ export const DEFAULT_CONFIG: HaltwingConfig = {
       id: "approve-money-movement",
       action: "require_approval",
       description: "Require human approval for refunds, payouts, transfers, or billing mutations",
-      toolPattern: "(stripe|refund|payout|transfer|charge|invoice)",
+      toolPattern: `^(?!${ONLY_LISTS}).*(stripe|refund|payout|transfer|charge|invoice)`,
       severity: "high",
     },
     {
@@ -252,6 +279,10 @@ export function loadConfig(configPath?: string, { validate = true } = {}): Haltw
   if (Array.isArray(config.rules)) {
     // Only shown to people, so a rule without them still works.
     config.rules = config.rules.map((rule) => rule && { ...rule, severity: rule.severity ?? "high", description: rule.description ?? "" });
+  }
+  // `init` writes these empty. That means not set, so it must not switch off what the environment sets.
+  for (const key of ["slackWebhookUrl", "slackSigningSecret", "telegramBotToken", "telegramChatId"] as const) {
+    if (raw[key] === "") config[key] = DEFAULT_CONFIG[key];
   }
   const problems = configProblems(config);
   if (problems.length > 0) throw new Error(`${candidate} has ${problems.length === 1 ? "a problem" : "problems"}:\n  ${problems.join("\n  ")}`);

@@ -136,6 +136,7 @@ const DASHBOARD_HTML = `<!doctype html>
   .counts > div { display: flex; flex-direction: column; justify-content: space-between; }
   .counts dd { margin-top: 4px; font-size: 24px; letter-spacing: -0.035em; line-height: 1.08; }
   #team { margin-top: 16px; }
+  #passes:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-bottom: 20px; }
 
   #pending { min-width: 0; }
   .empty { border-radius: 18px; background: var(--panel); padding: 24px; color: var(--muted); }
@@ -320,6 +321,7 @@ const DASHBOARD_HTML = `<!doctype html>
 
 <main class="shell">
   <p id="note" role="status" hidden></p>
+  <p id="passes" class="small" hidden><span id="passes-text"></span> <button id="ask-again" class="btn">Ask again</button></p>
   <div class="columns">
     <h2 id="waiting" aria-live="polite">Nothing waiting</h2>
     <div id="pending"><div id="no-pending" class="empty">Calls that match an approval rule will stop here until you decide.</div></div>
@@ -827,7 +829,7 @@ function renderCard(card) {
   put(card.hint, 'textContent',
     hangs ? "Its proxy isn't answering."
     : killed ? 'The kill switch is on. Reset it if you want to approve this call.'
-    : asking ? 'A popup on this Mac asks for your finger now.'
+    : asking ? 'A popup on this Mac asks you now.'
     : finger && card.touch === 'enough' ? 'There were enough popups in the last minute, so this call waits here.'
     : touch.problem && !signKey ? touch.problem
     : !operator && !touch.on ? 'Set a passcode first if you want to approve this call.'
@@ -1123,7 +1125,7 @@ function renderLock() {
   put($('stay-row'), 'hidden', $('lock').hidden);
   put($('stay'), 'value', String(minutes));
   const [title, text] =
-    finger ? ['Touch ID is on', 'When a call is held, a popup on this Mac shows it and asks for your finger. You can also answer here.']
+    finger ? ['Touch ID is on', 'When a call is held, a popup on this Mac shows it and asks for your finger, or for the password of your Mac if the lid is closed. You can also answer here.']
     : touch.on && !operator ? ['Approving needs a passcode now', touch.problem + ' You can still deny calls here. To approve without Touch ID, set a passcode in your own terminal and restart your AI apps:']
     : touch.on && !passcodeChanged ? ['Approving needs your passcode now', touch.problem]
     : !operator ? ['Set a passcode to approve calls', 'It proves an approval came from you and not from an agent. Until you have one, calls can only be denied. Run this in your own terminal:']
@@ -1204,7 +1206,7 @@ function renderSpend(id, usd, max) {
 /** "You", or "@ana in Slack". */
 function person(by) {
   const chat = /^(slack|telegram):(.+)$/.exec(by);
-  if (['operator:dashboard', 'operator:web', 'operator:touch-id'].includes(by)) return 'You';
+  if (['operator:dashboard', 'operator:web', 'operator:touch-id', 'operator:mac-password', 'operator:pass'].includes(by)) return 'You';
   return chat ? chat[2] + ' in ' + (chat[1] === 'slack' ? 'Slack' : 'Telegram') : String(by || 'Someone');
 }
 
@@ -1223,19 +1225,21 @@ function meaning(e) {
       return d.violations ? 'Blocked, its tools changed'
         : /^Tool not present/.test(d.reason) ? "Blocked, it isn't a known tool"
         : /^The login server/.test(d.reason) ? 'Blocked, the login server changed' : 'Blocked, its tools are not trusted';
-    case 'TOOL_ALLOWED': return 'Allowed';
+    case 'TOOL_ALLOWED': return d.notAsked ? 'Allowed without asking, because ' + (/same people/.test(d.notAsked) ? 'you approved a message to the same people' : 'you turned off asking for 1 hour') : 'Allowed';
     case 'TOOL_DENIED': return d.ruleId ? 'Blocked by a rule' : "Blocked, it couldn't be checked";
     case 'APPROVAL_REQUESTED': return 'Held';
     case 'APPROVAL_DECIDED':
       return d.decision === 'timed_out' ? 'Blocked, nobody answered'
         : d.decidedBy === 'system:client-gone' ? 'Blocked, the app stopped waiting'
         : d.decidedBy === 'system:proxy-stopped' ? 'Blocked, Haltwing was closed'
-        : d.decision === 'approved' ? person(d.decidedBy) + ' approved it' + (d.decidedBy === 'operator:touch-id' ? ' with Touch ID' : '')
+        : d.decision === 'approved' ? person(d.decidedBy) + ' approved it' + (d.decidedBy === 'operator:touch-id' ? ' with Touch ID' : d.decidedBy === 'operator:mac-password' ? ' with the password of your Mac' : d.decidedBy === 'operator:pass' ? ', with 1 hour without asking' : '')
         : d.decision === 'denied' ? person(d.decidedBy) + ' denied it'
         : d.decision === 'killed' ? person(d.decidedBy) + ' killed the agent' : 'Decided';
     case 'CIRCUIT_TRIPPED': return 'Blocked' + why;
     case 'KILLSWITCH_ENGAGED': return 'All agents were stopped';
     case 'KILLSWITCH_RESET': return 'You reset the kill switch';
+    case 'ASKING_PAUSED': return 'You turned off asking for 1 hour';
+    case 'ASKING_RESUMED': return 'Asking is on again';
     case 'LLM_REQUEST_ALLOWED': return d.upstreamStatus ? 'Model request failed (' + d.upstreamStatus + ')' : 'Model request allowed';
     case 'LLM_REQUEST_BLOCKED': return 'Model request blocked' + why;
   }
@@ -1314,10 +1318,18 @@ function render(data) {
   put($('cnt-error'), 'textContent', String(stats.recentErrorCount));
   put($('cnt-error'), 'className', stats.recentErrorCount ? 'sev-high' : '');
   renderTeam(data.team || []);
+  renderPasses(data.passes || []);
   renderCards(data.pending, data.history);
   renderKill();
   renderLock();
   renderAudit(data.audit);
+}
+
+/** Says which servers don't ask for now, because a person said so in the popup. */
+function renderPasses(passes) {
+  const time = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' });
+  put($('passes-text'), 'textContent', passes.map(p => shown(p.serverId) + " doesn't ask until " + time.format(new Date(p.until)) + '.').join(' '));
+  put($('passes'), 'hidden', !passes.length);
 }
 
 /** Says for which projects a team file adds rules. */
@@ -1380,6 +1392,7 @@ $('lock').onsubmit = unlock;
 $('relock').onclick = lock;
 $('stay').onchange = (event) => chooseStay(event.target.value);
 $('kill-btn').onclick = engage;
+$('ask-again').onclick = async () => { await post('/api/asking/resume', {}, 'It still does not ask.'); refresh(); };
 // The popup asks if you are sure, so this doesn't.
 $('reset-btn').onclick = () => signKey ? askReset(true) : reset();
 $('reset-no').onclick = () => askReset(false);
@@ -1485,6 +1498,9 @@ interface TeamShown {
   broken: boolean;
 }
 
+const isPass = (v: unknown): v is { serverId: string; until: number } =>
+  typeof v === "object" && v !== null && typeof (v as { serverId?: unknown }).serverId === "string" && Number.isFinite((v as { until?: unknown }).until);
+
 const isTeamShown = (v: unknown): v is TeamShown => {
   const team = v as Partial<TeamShown> | null;
   return typeof team === "object" && team !== null && typeof team.project === "string" && typeof team.rules === "number" && typeof team.broken === "boolean";
@@ -1492,6 +1508,7 @@ const isTeamShown = (v: unknown): v is TeamShown => {
 
 interface PeerState {
   team?: unknown;
+  passes?: unknown;
   stats: { totalAllowed: number; totalBlocked: number; recentErrorCount: number };
   pending: PendingApproval[];
   history: PendingApproval[];
@@ -1588,6 +1605,8 @@ export async function startAirlockServer(options: {
       let history = airlock.listHistory(20);
       const silentServers: string[] = [];
       if (!fromPeer) touchId.check();
+      const until = airlock.trust.passUntil();
+      const passes = until !== null && options.serverId ? [{ serverId: options.serverId, until }] : [];
       const own = options.team;
       const team: TeamShown[] = own ? [{ project: own.project, rules: own.rules.count, broken: own.problem !== undefined }] : [];
       if (!fromPeer && peers) {
@@ -1597,6 +1616,7 @@ export async function startAirlockServer(options: {
           if (status !== 200 || !areApprovals(peer?.pending) || !areApprovals(peer.history)) continue;
           pending = pending.concat(peer.pending);
           history = history.concat(peer.history);
+          if (Array.isArray(peer.passes)) passes.push(...peer.passes.filter(isPass));
           if (Array.isArray(peer.team)) team.push(...peer.team.filter(isTeamShown));
           stats.totalAllowed += Number(peer.stats?.totalAllowed) || 0;
           stats.totalBlocked += Number(peer.stats?.totalBlocked) || 0;
@@ -1610,6 +1630,7 @@ export async function startAirlockServer(options: {
         stats, pending, history, audit: recent, operator: operator.record(),
         passcodeChanged: operator.wasReplaced(), silent: silentServers,
         touchId: { on: touchId.on, problem: touchId.on ? touchId.problem : null },
+        passes: passes.slice(0, 64),
         everyoneStopped: fs.existsSync(userKillFile()), notStopped: killProblem(),
         team: [...new Map(team.map(({ project, rules, broken }) => [JSON.stringify([project, rules, broken]), { project, rules, broken }])).values()].slice(0, 20),
       });
@@ -1636,7 +1657,7 @@ export async function startAirlockServer(options: {
         return;
       }
       // Only a finger is written down as one.
-      const decidedBy = typeof body.decidedBy === "string" && !/touch-id/i.test(body.decidedBy) ? body.decidedBy : "operator:dashboard";
+      const decidedBy = typeof body.decidedBy === "string" && !/touch-id|mac-password|operator:pass/i.test(body.decidedBy) ? body.decidedBy : "operator:dashboard";
       const held = airlock.listPending().find((a) => a.id === id);
       if (!held && !fromPeer) {
         const replies = (await peers?.decide(url.pathname, { method: "POST", body: JSON.stringify(body) })) ?? [];
@@ -1659,6 +1680,14 @@ export async function startAirlockServer(options: {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(updated));
       return;
+    }
+
+    // Makes every server ask again. It only ever makes Haltwing stricter, so it needs no signature.
+    if (req.method === "POST" && url.pathname === "/api/asking/resume") {
+      await readJsonBody(req);
+      if (airlock.trust.endPass()) audit.tryLog("ASKING_RESUMED", "ALLOW", { serverId: options.serverId });
+      if (!fromPeer) await peers?.ask(url.pathname, { method: "POST", body: "{}" });
+      return sendJson(res, 200, { ok: true });
     }
 
     // Only opens the popup. What it answers settles the call, and shows up in the state.

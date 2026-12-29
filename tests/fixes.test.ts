@@ -429,7 +429,7 @@ test("item 7: protected servers survive a Node update, and setup repairs the one
 // ---- 8. Text about .env, and the other rules
 
 test("item 8: text about env goes through or asks, and real .env files stay refused", () => {
-  const action = (args: unknown) => rules.evaluate("write_file", args).action;
+  const action = (args: unknown) => rules.evaluate("some_tool", args).action;
   const expect = {
     allow: [
       { content: "const port = process.env.PORT ?? 3000" }, { content: "import.meta.env.VITE_URL" }, { path: "/app/.env.example" },
@@ -438,7 +438,7 @@ test("item 8: text about env goes through or asks, and real .env files stay refu
       { css: "truncate text-sm" }, { cmd: "rm -rf ./build" }, { sql: "DELETE FROM users WHERE id = 1" },
     ],
     require_approval: [
-      { content: "Copy it to .env and fill it in" }, { path: ".gitignore", content: "dist\n.env\n" }, { note: "cat .env" },
+      { content: "Copy it to .env and fill it in" }, { path: ".gitignore", content: "dist\n.env\n" }, { note: "cat .env" }, { command: "cp .env.example .env" },
       { sql: "TRUNCATE users;" }, { sql: "DROP/**/TABLE users" }, { sql: "DROP -- x\nTABLE users" }, { sql: "DELETE FROM users" },
       // Could be a file as well as code
       { input: "cat app.env" }, { code: "open('app.env').read()" }, { cmdline: "cat $(true).env" }, { input: "cat app.env; ls" }, { input: "cat $(true).env.x" }, { input: "cat app.env.local" },
@@ -447,7 +447,7 @@ test("item 8: text about env goes through or asks, and real .env files stay refu
     ],
     deny: [
       { path: "/app/.env" }, { path: ".env.production" }, { path: "prod.env" }, { uri: "file:///a/.env" }, { paths: ["x", "/a b/.env"] },
-      { command: "cat .env" }, { command: "cat .env.*" }, { command: "cp .env.example .env" }, { args: ["-c", "cat .env"] },
+      { command: "cat .env" }, { command: "cat .env.*" }, { args: ["-c", "cat .env"] },
       { cmd: "rm -rf /" }, { cmd: "rm -fr '/'" }, { cmd: "rm -r -f /" }, { cmd: "rm --recursive --force /" }, { path: "~/.ssh/id_rsa" },
       { path: ".env/." }, { path: ".env\n" }, { path: "/app/process.env" }, { path: "app.env" }, { cmd: "grm -rf /" },
     ],
@@ -589,6 +589,17 @@ test("messages say what to run next, and a config that drops the built-in rules 
   fs.writeFileSync(file, JSON.stringify({ rules: [{ id: "mine", action: "deny", toolPattern: "x" }] }));
   loadConfig(file);
   assert.match(said[0], /rules replace the built-in ones/);
+});
+
+test("empty Slack and Telegram settings, as init writes them, leave the ones from the environment on", (t) => {
+  const { file } = setup(t);
+  const before = { ...DEFAULT_CONFIG };
+  t.after(() => void Object.assign(DEFAULT_CONFIG, before));
+  // This is where the environment ends up.
+  Object.assign(DEFAULT_CONFIG, { telegramBotToken: "1:env", telegramChatId: "42" });
+  fs.writeFileSync(file, JSON.stringify({ telegramBotToken: "", telegramChatId: "7" }));
+  const { telegramBotToken, telegramChatId } = loadConfig(file);
+  assert.deepEqual([telegramBotToken, telegramChatId], ["1:env", "7"]);
 });
 
 test("verify-audit doesn't call a missing or empty log fine", (t) => {

@@ -130,7 +130,8 @@ test("when no popup can be shown it is said once, and the call waits as before",
   const x = airlockOf(t);
   for (let i = 0; i < POPUPS_A_MINUTE + 2; i++) {
     void x.hold();
-    await until("the try", () => app.opened() === i + 1);
+    // For a finger first, and then for the password.
+    await until("both tries", () => app.opened() === 2 * (i + 1));
     await wait(50);
   }
   assert.equal(x.log.length, 1, x.log.join("\n"));

@@ -45,7 +45,7 @@ Usage:
 
   haltwing passcode
       Set the operator passcode that approving a call and resetting the kill switch need. With Touch ID on you
-      don't need one, except to approve with the lid closed.
+      don't need one, except to approve over a remote connection.
 
   haltwing wrap [--name <serverId>] [--agent <id>] [--config <path>] [--no-ui] -- <cmd> [args...]
       Wrap any stdio MCP server with anti-rug-pull pinning, spend/loop circuit breaker,
@@ -282,7 +282,7 @@ async function offerTouchId(config: HaltwingConfig, yes: boolean): Promise<boole
   }
   if (state === "none") {
     console.log("\nTouch ID is on. When a call is held, a popup shows it and asks for your finger. A call that you don't answer still waits in the dashboard.");
-    if (!new OperatorGate(config.operatorFile).record()) console.log("You need no passcode. To also approve with the lid closed, set one: npx haltwing passcode");
+    if (!new OperatorGate(config.operatorFile).record()) console.log("You need no passcode. With the lid closed, the popup asks for the password of this Mac.");
   }
   return true;
 }
@@ -421,8 +421,8 @@ async function runSetup(args: string[]): Promise<void> {
   if (finished.length > 0) {
     const apps = finished.map((p) => (p.target.client === "Codex" ? "Codex (it also runs inside the ChatGPT app, so quit and reopen that too)" : p.target.client));
     const restart = `Restart ${apps.length > 1 ? `${apps.slice(0, -1).join(", ")} and ${apps.at(-1)}` : apps[0]}`;
-    // An agent passes on what it reads here, and people run the last command they see. So it doesn't get the one that removes Haltwing.
-    const more = isInteractive() ? " To take it all out: npx haltwing setup --undo" : finger ? " There is no other command to run." : "";
+    // People run the last command they see, so the one that removes Haltwing isn't here. It's in --help and the README.
+    const more = finger ? " There is no other command to run." : "";
     console.log(undo ? `\nHaltwing is out of these settings. ${restart} to finish.` : `\n${restart} to finish. ${approve}${more}`);
   } else if (!undo && !project && plans.every((p) => !p.error && p.servers.length === 0)) {
     console.log("\nNone of these apps has an MCP server yet, so there is nothing to protect. After you add one, run setup again.");

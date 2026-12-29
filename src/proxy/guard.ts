@@ -99,6 +99,7 @@ export class Guard {
         this.audit.tryLog("KILLSWITCH_ENGAGED", "BLOCK", { reason });
       },
       isKilled: () => this.circuit.isKillSwitchEngaged(),
+      onPass: (until) => this.audit.tryLog("ASKING_PAUSED", "ALLOW", { serverId, until: new Date(until).toISOString() }),
       onSettled: (a) =>
         this.audit.tryLog("APPROVAL_DECIDED", a.status === "approved" ? "ALLOW" : "BLOCK", {
           approvalId: a.id,
@@ -109,6 +110,7 @@ export class Guard {
           ...(a.developer && { developer: a.developer }),
         }),
     });
+    this.circuit.onReset = () => this.airlock.trust.forget();
   }
 
   /** Too many of these pause this server for a while. The others go on. */
@@ -184,10 +186,18 @@ export class Guard {
     }
 
     const evaluation = this.policy.evaluate(toolName, toolArgs);
-    const { action, matchedRule: rule, redactedArgs, matches } = evaluation;
+    const { action, matchedRule: rule, redactedArgs, matches, rules } = evaluation;
+    const { trust } = this.airlock;
     if (action === "require_approval" && rule) {
+      const notAsked = trust.covers(toolName, toolArgs, rules);
+      if (notAsked) {
+        if (signal?.aborted) return { allowed: false, status: 499 };
+        audit.log("TOOL_ALLOWED", "ALLOW", { serverId, toolName, notAsked, ruleId: rule.id, severity: rule.severity, matched: matches, redactedArgs });
+        return { allowed: true };
+      }
       const refusal = await this.hold(id, toolName, evaluation, rule, this.explain(toolName, toolArgs, evaluation, rule, call), signal);
       if (refusal) return refusal;
+      trust.remember(toolName, toolArgs, rules);
     } else if (action !== "allow") {
       audit.tryLog("TOOL_DENIED", "BLOCK", { serverId, toolName, ruleId: rule?.id, severity: rule?.severity, matched: matches, redactedArgs });
       return refuse(403, id, HALTWING_ERROR_CODES.POLICY_DENIED, `HALTWING DENIED [${rule?.id}]: ${rule?.description}${rule?.fromTeam ? NOT_OURS : ""}`);
@@ -223,6 +233,8 @@ export class Guard {
     const { redactedArgs, matches: matched } = evaluation;
     this.log(`AIRLOCK HOLD: "${toolName}" matched [${rule.id}] — waiting for human approval at ${this.airlock.baseUrl}`);
     this.audit.log("APPROVAL_REQUESTED", "HOLD", { serverId, toolName, ruleId: rule.id, severity: rule.severity, matched, redactedArgs });
+    const { trust } = this.airlock;
+    const [canPass, often] = [trust.canPass(evaluation.rules), trust.asksOften()];
     const { approval, decision } = await this.airlock.requestApproval({
       workspace: config.workspace,
       ...(this.team && { project: this.team.project }),
@@ -236,6 +248,8 @@ export class Guard {
       ruleDescription: rule.description,
       severity: rule.severity,
       help,
+      canPass,
+      offerPass: often,
       signal,
     });
     if (signal?.aborted) return { allowed: false, status: 499 };

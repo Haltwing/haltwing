@@ -19,9 +19,9 @@
     {
       "id": "block-destructive-sql",
       "action": "require_approval",
-      "description": "Hold destructive SQL (DROP, TRUNCATE, ALTER, unbounded DELETE) at the Airlock",
-      "toolPattern": ".*",
-      "argPattern": "(\\b(DROP(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}(TABLE|DATABASE|SCHEMA)|(TRUNCATE|ALTER)(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}TABLE|DELETE(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}FROM(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}[\\w.\"\\x60\\[\\]]{1,200}((?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}WHERE(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}(1\\s{0,9}=\\s{0,9}1|TRUE))?((?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){0,20}(;|$)|((?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){21}|(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){0,20}/\\*(?:[^*]|\\*(?!/)){501}))|(DROP|TRUNCATE|ALTER|DELETE(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}FROM)((?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){21}|(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){0,20}/\\*(?:[^*]|\\*(?!/)){501})|DELETE(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){21})|\"sql\"\\s*:\\s*\"\\s*TRUNCATE(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}[\\w.\"\\x60\\[\\]]{1,200})",
+      "description": "Hold destructive SQL (DROP, TRUNCATE, ALTER that does more than add, unbounded DELETE) at the Airlock",
+      "toolPattern": "^(?!^(?:github[^a-z0-9])?(?:create|open|update|add|edit|write|reply)[^a-z0-9]?(?:to[^a-z0-9]?)?(?:pull[^a-z0-9]?request|issue|(?:issue|review|pull[^a-z0-9]?request)[^a-z0-9]?comment|comment|review)$|^(?:write|create|edit)[^a-z0-9]?(?:text[^a-z0-9]?)?files?$)",
+      "argPattern": "(\\b(DROP(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}(TABLE|DATABASE|SCHEMA)|TRUNCATE(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}TABLE|ALTER(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}TABLE(?!(?:\\s|\\\\[nrt]){1,20}(IF(?:\\s|\\\\[nrt]){1,20}EXISTS(?:\\s|\\\\[nrt]){1,20})?(ONLY(?:\\s|\\\\[nrt]){1,20})?[\\w.\"\\x60\\[\\]\\\\]{1,200}?(?:\\s|\\\\[nrt]){1,20}ADD\\b(?![^;]{0,2000}\\b(DROP|ALTER|RENAME|MODIFY|CHANGE|TRUNCATE|REMOVE|DISCARD|EXCHANGE|DELETE)\\b)([^;,]|,(?=(?:\\s|\\\\[nrt]){0,20}(ADD\\b|\\d))){1,2000}(;|$|\"\\s{0,5}[,}]))|DELETE(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}FROM(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}[\\w.\"\\x60\\[\\]]{1,200}((?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}WHERE(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}(1\\s{0,9}=\\s{0,9}1|TRUE))?((?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){0,20}(;|$)|((?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){21}|(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){0,20}/\\*(?:[^*]|\\*(?!/)){501}))|(DROP|TRUNCATE|ALTER|DELETE(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}FROM)((?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){21}|(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){0,20}/\\*(?:[^*]|\\*(?!/)){501})|DELETE(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){21})|\"sql\"\\s*:\\s*\"\\s*TRUNCATE(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}[\\w.\"\\x60\\[\\]]{1,200})",
       "severity": "critical"
     },
     {
@@ -39,6 +39,14 @@
       "toolPattern": "^(?!.*(search|docs)).*(sql|quer|exec|migrat|db|database|statement)",
       "argPattern": "(^|[;\\n\"']|\\*/)[^\\S\\n]*(DROP(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}(MATERIALIZED(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20})?(VIEW|USER|ROLE)(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}[\\w\"'\\x60\\[]|(DROP|TRUNCATE|ALTER|DELETE((?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}FROM)?)(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){0,20}--[^\\n]{501})",
       "severity": "critical"
+    },
+    {
+      "id": "approve-sql-wide",
+      "action": "require_approval",
+      "description": "Hold a DELETE that picks rows by searching text (LIKE), and an UPDATE without a WHERE, in tools that run SQL",
+      "toolPattern": "^(?!.*(search|docs)).*(sql|quer|exec|migrat|db|database|statement)",
+      "argPattern": "(\\bDELETE(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}FROM(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}(ONLY(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20})?[\\w.\"\\x60\\[\\]]{1,200}(?=\\s|/)(?=[^;]{0,2000}?(?:\\b(?:I?LIKE|RLIKE|REGEXP|SIMILAR(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}TO)\\b|\\s!?~))|(^|[;\\n\")]|\\*/)[^\\S\\n]*UPDATE(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}(ONLY(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20})?[\\w.\"\\x60\\[\\]]{1,200}((?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}(AS(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20})?\\w{1,60})?(?:\\s+(?!\\s)|/\\*(?:[^*]|\\*(?!/)){0,500}\\*/|--[^\\n]{0,500}\\n){1,20}SET\\b(?![^;]{0,4000}\\b(WHERE|LIMIT)\\b))",
+      "severity": "high"
     },
     {
       "id": "block-shell-wipe",
@@ -61,7 +69,7 @@
       "action": "deny",
       "description": "Hard-block reading or writing private SSH keys, AWS credentials or .env files",
       "toolPattern": ".*",
-      "argPattern": "(\\.ssh(?<!(?<![\\w.-])(ssh|scp|sftp|ssh-keygen|ssh-copy-id)\\s([^\\n;|&]{0,200}\\s)?-[a-z]{0,5}[if]\\s{0,5}[\"'\\\\]{0,3}[^\\s\"';|&<>]{0,200}\\.ssh)([\"']?[/\\\\]{1,4}(?!(config|known_hosts|known_hosts\\.old|[\\w.*-]{0,100}\\.pub)(?![\\w./\\\\-]))[\\w*?{[]|(?![\\w.-])[^\\n]{0,200}\\bid_(rsa|dsa|ecdsa|ed25519)(_sk)?(?![\\w-]|\\.pub))|\\.aws/credentials|^(\\S*|([a-z]:|~|\\.{1,2}|file://)?[/\\\\][^\\n]*)(?<!(^|[^/\\\\\\w])(process\\??|import\\.meta|deno|bun|ctx|context|this|self|globalthis|window|[ce]))\\.env(?![a-z0-9])(?!([._-]{1,3}[a-z0-9]{1,30}){0,3}[._-]{1,3}(example|sample|template|dist)(?![a-z0-9_-]))[\\w./\\\\-]{0,100}\\s{0,10}$|\"(cmd|command|commands|script|args|argv|shell|exec|run|bash)\"\\s*:\\s*(\\[[^\\]]{0,1000})?\"([^\"\\\\]|\\\\.){0,10000}(?<!(^|[^/\\\\\\w])(process\\??|import\\.meta|deno|bun|ctx|context|this|self|globalthis|window|[ce]))\\.env(?![a-z0-9])(?!([._-]{1,3}[a-z0-9]{1,30}){0,3}[._-]{1,3}(example|sample|template|dist)(?![a-z0-9_-])))",
+      "argPattern": "(\\.ssh(?<!(?<![\\w.-])(ssh|scp|sftp|ssh-keygen|ssh-copy-id)\\s([^\\n;|&]{0,200}\\s)?-[a-z]{0,5}[if]\\s{0,5}[\"'\\\\]{0,3}[^\\s\"';|&<>]{0,200}\\.ssh)([\"']?[/\\\\]{1,4}(?!(config|known_hosts|known_hosts\\.old|[\\w.*-]{0,100}\\.pub)(?![\\w./\\\\-]))[\\w*?{[]|(?![\\w.-])[^\\n]{0,200}\\bid_(rsa|dsa|ecdsa|ed25519)(_sk)?(?![\\w-]|\\.pub))|\\.aws/credentials|^(\\S*|([a-z]:|~|\\.{1,2}|file://)?[/\\\\][^\\n]*)(?<!(^|[^/\\\\\\w])(process\\??|import\\.meta|deno|bun|ctx|context|this|self|globalthis|window|[ce]))\\.env(?![a-z0-9])(?!([._-]{1,3}[a-z0-9]{1,30}){0,3}[._-]{1,3}(example|sample|template|dist)(?![a-z0-9_-]))[\\w./\\\\-]{0,100}\\s{0,10}$|\"(cmd|command|commands|script|args|argv|shell|exec|run|bash)\"\\s*:\\s*(\\[[^\\]]{0,1000})?\"([^\"\\\\]|\\\\.){0,10000}(?<!(^|[^/\\\\\\w])(process\\??|import\\.meta|deno|bun|ctx|context|this|self|globalthis|window|[ce]))(?<!\\bcp\\s{1,5}(-[ni]\\s{1,5})?[\\w./-]{0,100}\\.env\\.(example|sample|template|dist)\\s{1,5}[\\w./-]{0,100})\\.env(?![a-z0-9])(?!([._-]{1,3}[a-z0-9]{1,30}){0,3}[._-]{1,3}(example|sample|template|dist)(?![a-z0-9_-])))",
       "severity": "critical"
     },
     {
@@ -75,8 +83,8 @@
     {
       "id": "approve-env-mention",
       "action": "require_approval",
-      "description": "Require human approval when text mentions a .env file, in case it is a way to read it",
-      "toolPattern": ".*",
+      "description": "Require human approval when a call mentions a .env file, in case it is a way to read it. Messages, notes and the like may",
+      "toolPattern": "^(?!^(?:github[^a-z0-9])?(?:create|open|update|add|edit|write|reply)[^a-z0-9]?(?:to[^a-z0-9]?)?(?:pull[^a-z0-9]?request|issue|(?:issue|review|pull[^a-z0-9]?request)[^a-z0-9]?comment|comment|review)$|^(?:write|create|edit)[^a-z0-9]?(?:text[^a-z0-9]?)?files?$|(?!.*(?:run|exec|shell|bash|terminal|command|cmd|script|python|node|code|eval|repl|console|sandbox|process|file|query|sql)).*(?:message|comment|issue|e?mail|chat|reply|review|ticket|task|memory|draft|page|search|note(?!book)|docs?(?![a-z])|document))",
       "argPattern": "((?<![\\w?])\\.env(?![a-z0-9])(?!([._-]{1,3}[a-z0-9]{1,30}){0,3}[._-]{1,3}(example|sample|template|dist)(?![a-z0-9_-]))|[/\\\\][\\w.-]{0,100}\\.env(?![a-z0-9])(?!([._-]{1,3}[a-z0-9]{1,30}){0,3}[._-]{1,3}(example|sample|template|dist)(?![a-z0-9_-]))|(?<!(^|[^/\\\\\\w])(process\\??|import\\.meta|deno|bun))\\.env(?![a-z0-9])(?!([._-]{1,3}[a-z0-9]{1,30}){0,3}[._-]{1,3}(example|sample|template|dist)(?![a-z0-9_-]))(?!\\??\\.(?!(local|prod|production|dev|development|stag|stage|staging|test|bak|backup|old|orig|save|copy|enc)(?![a-z]))[a-z_$]|\\??\\.?\\[))",
       "severity": "medium"
     },
@@ -91,7 +99,7 @@
       "id": "approve-money-movement",
       "action": "require_approval",
       "description": "Require human approval for refunds, payouts, transfers, or billing mutations",
-      "toolPattern": "(stripe|refund|payout|transfer|charge|invoice)",
+      "toolPattern": "^(?!^(?:[a-z0-9]+[^a-z0-9]+)?(?:list|search|retrieve|fetch|count|read|view|show|describe|find|lookup|get(?![^a-z0-9]?(?:refund|payout)))(?!.*(?:creat|send|pay(?!ment|out)|updat|make|issue|process|approv|cancel|delet|final|void|captur|and))).*(stripe|refund|payout|transfer|charge|invoice)",
       "severity": "high"
     },
     {

@@ -1,9 +1,18 @@
 # HALTWING
 
-**Zero-dependency local MCP & AI-Agent Kill-Switch Firewall.**  
+**Makes your AI agent ask before risky tool calls, like deleting a database table.** Works with Claude Code, Claude Desktop, Cursor and Codex. Free, MIT, no runtime dependencies.
+
 Stop destructive tool calls (`DROP TABLE`, rogue Stripe refunds, `.env` exfiltration), block MCP schema rug-pulls, and sever overnight `429` runaway token loops, while keeping raw credentials local.
 
-**Zero telemetry.** The CLI reports nothing to us: no calls, no logs, no usage numbers. It talks to your own servers, and to Slack or Telegram only if you connect them.
+**Normal calls go straight through.** Risky ones wait for your yes, and a few, like reading `.env`, are refused.
+
+**Zero CLI telemetry. What Haltwing records stays on your computer.** It reports nothing to us: no calls, no logs, no usage numbers. It connects only to the servers you put behind it and their login servers, and to Slack or Telegram if you set them up. (`npx` itself asks npm for the package, as with any other.)
+
+### Why not just Claude Code hooks?
+
+- Hooks cover MCP tools too, and also Claude Code's own shell and file tools, which Haltwing doesn't see. If you only use Claude Code and like writing hooks, they may be all you need.
+- Haltwing is one setup for Claude Code, Cursor, Claude Desktop and Codex. Risky MCP calls wait for your finger (Touch ID) or your passcode, and no answer means no.
+- A team can share rules in its repository, with a GitHub check that turns red when someone weakens one.
 
 ---
 
@@ -26,6 +35,8 @@ Stop destructive tool calls (`DROP TABLE`, rogue Stripe refunds, `.env` exfiltra
 
 ## Quickstart
 
+Needs Node 20 or newer. `setup` works on macOS and Linux, not on Windows yet.
+
 ```bash
 # Protect every local MCP server in Claude Desktop, Claude Code, Cursor and Codex.
 # Shows the changes and asks first. Undo with: npx haltwing setup --undo
@@ -41,7 +52,7 @@ npx haltwing scan
 npx haltwing init
 
 # Wrap any stdio MCP server
-npx haltwing wrap --name prod-postgres -- npx -y @modelcontextprotocol/server-postgres "$DATABASE_URL"
+npx haltwing wrap --name my-server -- npx -y my-mcp-server@1.2.3
 
 # Proxy any remote Streamable HTTP MCP server (n8n, Stripe MCP, Supabase MCP)
 npx haltwing mcp-http --name remote-crm --upstream https://remote-mcp.example.com/mcp --port 8789
@@ -103,9 +114,13 @@ After **Deny**, **Kill agent** or no answer, the card says so, and what never re
 
 ### Who can approve
 
-**On a Mac with Touch ID,** `haltwing setup` offers to turn it on. When a call is held, a popup of macOS shows the start of the call and asks for your finger, in front of whatever you are doing. **Deny** denies it, and **See the whole call** opens the dashboard. If nobody answers, the call stays held until its time is up, and is refused then. At most 3 popups a minute open by themselves. Further calls wait in the dashboard. You need no passcode, also not to reset the kill switch: that asks for your finger or the password of your Mac. `"touchId": false` in the config turns it off.
+**On a Mac with Touch ID,** `haltwing setup` offers to turn it on. When a call is held, a popup of macOS shows the start of the call and asks for your finger, in front of whatever you are doing. **Deny** denies it, and **See the whole call** opens the dashboard. With the lid closed, it asks for the password of your Mac. If nobody answers, the call stays held until its time is up, and is refused then. At most 3 popups a minute open by themselves. Further calls wait in the dashboard. You need no passcode, also not to reset the kill switch: that asks for your finger or the password of your Mac. `"touchId": false` in the config turns it off.
 
-**Everywhere else,** and when Touch ID can't be used, for example with the lid closed, approving a held call or resetting the kill switch needs a signature made from your passcode. Only the public key is stored.
+**If a server asks twice in 10 minutes,** the popup offers **Don't ask for 1 hour**. After your finger, that server's calls go through for an hour and are only written to the log, also ones that delete. Refunds and other money calls still ask, so do the rules of your team, and what Haltwing always blocks stays blocked. **Ask again** in the dashboard ends it early. So does restarting the app, or a reset of the kill switch.
+
+**After you approve an email or text message,** more messages with the same tool to the same people go through for 30 minutes.
+
+**Everywhere else,** and over a remote connection, approving a held call or resetting the kill switch needs a signature made from your passcode. Only the public key is stored.
 
 Either way, an agent that can reach the local API or read your files can't approve its own calls with them. Denying and stopping need neither.
 
@@ -268,6 +283,7 @@ If the repository has [rules for the team](#teams), the action also checks those
 ## Local Development & Live Exploit Demos
 
 ```bash
+git clone https://github.com/Haltwing/haltwing.git && cd haltwing
 npm install
 npm test
 
@@ -288,5 +304,5 @@ npm run demo:429
 
 ## Architecture
 
-- **Local Data Plane (`src/` — MIT, Zero Runtime Dependencies):** Runs on your machine or inside your VPC. Raw DB passwords and API keys stay local.
+- **Local Data Plane (`src/`, MIT, Zero Runtime Dependencies):** Runs on your machine or inside your VPC. Raw DB passwords and API keys stay local.
 - **Website ([haltwing.com](https://haltwing.com)):** Try an attack in the browser, scan an `mcp.json` for free, and read the [docs](https://haltwing.com/docs).

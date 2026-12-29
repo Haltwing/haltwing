@@ -163,6 +163,8 @@ export interface AuditEntry {
     | "CIRCUIT_TRIPPED"
     | "KILLSWITCH_ENGAGED"
     | "KILLSWITCH_RESET"
+    | "ASKING_PAUSED"
+    | "ASKING_RESUMED"
     | "LLM_REQUEST_ALLOWED"
     | "LLM_REQUEST_BLOCKED";
   decision: "ALLOW" | "BLOCK" | "HOLD";

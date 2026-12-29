@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.6.2
+
+Asks less often, needs a passcode less often, and catches two mistakes that are easy to miss. If your config has its own `rules`, they stay as they are.
+
+- **Don't ask for 1 hour.** If a server asks twice in 10 minutes, the Touch ID popup offers this. After your finger, that server's calls go through for an hour and are only written to the log, **also ones that delete**. Money calls and your team's rules still ask, and what is always blocked stays blocked. **Ask again** in the dashboard ends it. So does restarting the app, or a reset of the kill switch.
+- **No passcode with the lid closed.** The popup then asks for the password of your Mac.
+- **One yes covers a conversation.** After you approve an email or text message, more messages with the same tool to the same people go through for 30 minutes. A new recipient or attachment asks again.
+- **Writing a migration goes through.** A file that contains `DROP TABLE` drops nothing. Running it is still held.
+- **Looking at money goes through** with names like `get_invoice` too. `get_refund` still asks, because it can mean "make one".
+- **A message, note or document may mention `.env`.** Any other tool that does still asks. Reading the file itself is still refused.
+- **Adding to a table goes through:** `ALTER TABLE users ADD COLUMN age int`. Anything else an `ALTER TABLE` does is still held.
+- **Listing money goes through,** such as `list_invoices` or `list_refunds`. Moving it is still held.
+- **Text for people goes through:** a pull request, issue or comment may say `DROP TABLE` or `.env`, and a file may mention `.env`. The file `.env` itself stays closed.
+- **`cp .env.example .env` asks now** instead of being refused.
+- **Deleting whatever a text search finds is held:** `DELETE FROM users WHERE email LIKE '%test%'` also deletes a customer called Testa. Deleting by id, date or status goes through.
+- **An `UPDATE` without a `WHERE` is held,** because it changes every row.
+- `setup` no longer ends with the command that removes Haltwing. It's in `npx haltwing --help` and the README.
+- **Slack and Telegram settings from the environment work next to a config made by `init`.** `init` writes those settings empty, and an empty one used to switch off `HALTWING_TELEGRAM_BOT_TOKEN` and the others without a word.
+- The interactive demo prints the address of its own dashboard, also when port 8788 is taken.
+
 ## 0.6.1
 
 Makes it harder to remove Haltwing by accident, after that happened in the first real install by an agent. What gets held, blocked or allowed has not changed.

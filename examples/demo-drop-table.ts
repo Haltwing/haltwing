@@ -36,7 +36,12 @@ async function main(): Promise<void> {
     { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, HALTWING_HOME: tmpDir, PATH: tmpDir } },
   );
 
-  proc.stderr.on("data", (d: Buffer) => process.stderr.write(d));
+  // The port may be taken, for example by a real Haltwing. Then the dashboard of this demo is at a later one.
+  let dashboard = `http://127.0.0.1:${port}`;
+  proc.stderr.on("data", (d: Buffer) => {
+    dashboard = /dashboard live at (http:\S+)/.exec(String(d))?.[1] ?? dashboard;
+    process.stderr.write(d);
+  });
   const rl = readline.createInterface({ input: proc.stdout });
   const waiters: Array<(msg: Record<string, unknown>) => void> = [];
   rl.on("line", (line) => {
@@ -65,15 +70,15 @@ async function main(): Promise<void> {
 
   console.log("2) Rogue agent attempts: DROP TABLE users;");
   if (interactive) {
-    console.log(`   -> OPEN http://127.0.0.1:${port} IN YOUR BROWSER and click [APPROVE], [DENY], or [KILL AGENT]!\n`);
+    console.log(`   -> OPEN ${dashboard} IN YOUR BROWSER and click [APPROVE], [DENY], or [KILL AGENT]!\n`);
   } else {
     console.log("   -> Holding at Airlock... simulating operator clicking [KILL AGENT] in 400ms...");
     setTimeout(async () => {
-      const stateRes = await fetch(`http://127.0.0.1:${port}/api/state`);
+      const stateRes = await fetch(`${dashboard}/api/state`);
       const state = (await stateRes.json()) as { pending: Array<{ id: string }> };
       const pendingId = state.pending[0]?.id;
       if (pendingId) {
-        await fetch(`http://127.0.0.1:${port}/api/approvals/${pendingId}/decide`, {
+        await fetch(`${dashboard}/api/approvals/${pendingId}/decide`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ decision: "killed", decidedBy: "founder:mobile" }),
