@@ -566,7 +566,7 @@ test("the browser tab says that a call waits, and goes back to normal after", as
   const page = await open(t, x.ui);
   const normal = page.tab();
   assert.equal(normal.title, "Haltwing");
-  assert.match(normal.icon, /#ff5500/);
+  assert.match(normal.icon, /<g fill="#fff"/);
 
   await x.hold();
   await page.refresh();

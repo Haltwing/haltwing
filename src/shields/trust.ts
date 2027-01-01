@@ -8,10 +8,10 @@ export const SAME_PEOPLE_MS = 30 * 60_000;
 const OFTEN_MS = 10 * 60_000;
 const MOST_KEPT = 50;
 
-const MONEY = "approve-money-movement";
-const MESSAGES = "approve-bulk-outbound";
+const MONEY = ["approve-money-movement", "approve-graphql-money"];
+const MESSAGES = ["approve-bulk-outbound", "approve-message-to-people"];
 /** What a message says. Everything else in the call, such as who gets it and what is attached, has to stay the same. */
-const WORDS = /^(subject|body|text|html|content|message)$/i;
+const WORDS = /^(subject|body|text|html|html_?body|content|message)$/i;
 const TO_MANY = /bulk|broadcast|batch/i;
 
 /**
@@ -47,7 +47,7 @@ export class Trust {
 
   /** Money always asks, and so does a rule of the project, because one person can't lift it for the others. */
   public canPass(rules: PolicyRule[]): boolean {
-    return rules.length > 0 && rules.every((r) => r.action === "require_approval" && r.id !== MONEY && !r.fromTeam);
+    return rules.length > 0 && rules.every((r) => r.action === "require_approval" && !MONEY.includes(r.id) && !r.fromTeam);
   }
 
   /** Why this call needs no question, in words for the log. Null if it does. */
@@ -77,7 +77,7 @@ export class Trust {
 
 /** The same for two messages that differ only in what they say. Null for anything but a message to people the call names. */
 function sameMessage(toolName: string, args: unknown, rules: PolicyRule[]): string | null {
-  if (!rules.every((r) => r.id === MESSAGES) || TO_MANY.test(toolName)) return null;
+  if (!rules.every((r) => MESSAGES.includes(r.id)) || TO_MANY.test(toolName)) return null;
   if (typeof args !== "object" || args === null || Array.isArray(args)) return null;
   const rest = Object.entries(args).filter(([name]) => !WORDS.test(name)).sort(([a], [b]) => (a < b ? -1 : 1));
   const named = rest.some(([name, value]) => /^(to|recipients?|phone(_?number)?|e?mail)$/i.test(name) && value !== "" && value !== null && JSON.stringify(value) !== "[]");

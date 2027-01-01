@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.6.3
+
+Asks before messages, sharing, publishing and database branches in more tools. If your config has its own `rules`, they stay as they are, so copy the new ones from `haltwing.config.example.json` if you want them.
+
+- **The dashboard and the Touch ID popup look like the website:** black, white wings, and one color for calls that wait for you.
+- **Turning on row level security goes through:** `ALTER TABLE notes ENABLE ROW LEVEL SECURITY`, which most Supabase migrations do for every new table. Turning it off is still held.
+- **More tools ask, by what they do and not only by one spelling of their name:**
+  - Messages to an email address or a phone number, replies to an email and forwarding one, such as Gmail's `send_message`, `reply` and `forward`. A post in a chat channel, a draft and a label don't ask.
+  - Sharing a file (`share_file`), and publishing a site, theme, video or post for everyone.
+  - Deleting, resetting or merging a copy of a database (`delete_branch` with a `branch_id`), and pausing a project. A git branch doesn't ask.
+  - GraphQL changes that delete, cancel, refund or take money, such as `productDelete` or `refundCreate` in Shopify. Other changes don't ask.
+
 ## 0.6.2
 
 Asks less often, needs a passcode less often, and catches two mistakes that are easy to miss. If your config has its own `rules`, they stay as they are.

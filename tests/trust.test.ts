@@ -98,7 +98,7 @@ test("the hour is over after an hour, and when the clock is set back", () => {
   assert.ok(trust.covers("q", {}, sql, now + PASS_MS - 1));
   assert.equal(trust.covers("q", {}, sql, now + PASS_MS), null);
   assert.equal(trust.covers("q", {}, sql, now - 1), null);
-  for (const rules of [[rule("approve-money-movement")], [sql[0], rule("approve-money-movement")], [rule("x", { fromTeam: true })], [rule("x", { action: "deny" })], []]) {
+  for (const rules of [[rule("approve-money-movement")], [rule("approve-graphql-money")], [sql[0], rule("approve-money-movement")], [rule("x", { fromTeam: true })], [rule("x", { action: "deny" })], []]) {
     assert.equal(trust.covers("q", {}, rules, now + 1), null, JSON.stringify(rules));
   }
 });
@@ -118,6 +118,14 @@ test("one yes covers more messages to the same people, and nobody else", () => {
   assert.ok(!covered(first, "send_sms"));
   assert.ok(!covered(first, "send_email", [...mail, rule("approve-env-mention")]));
   assert.ok(!covered(first, "send_email", mail, now + SAME_PEOPLE_MS));
+  // The same for the other rule for messages, such as Gmail's send_message. A draft by its id can say anything to anyone.
+  const gmail = [rule("approve-message-to-people")];
+  trust.remember("send_message", { to: ["ann@example.com"], body: "One" }, gmail, now);
+  assert.ok(covered({ to: ["ann@example.com"], body: "Two", subject: "Re" }, "send_message", gmail));
+  assert.ok(!covered({ to: ["ann@example.com"], body: "Two", draftId: "r-1" }, "send_message", gmail));
+  assert.ok(!covered({ to: ["bob@example.com"], body: "Two" }, "send_message", gmail));
+  trust.remember("reply", { messageId: "1", body: "One" }, gmail, now);
+  assert.ok(!covered({ messageId: "1", body: "Two" }, "reply", gmail));
   // Nobody is named, or it goes to many.
   for (const [tool, args] of [["send_email", { list: "all", body: "x" }], ["send_email", { to: "", body: "x" }], ["send_bulk_email", first], ["broadcast", first]] as const) {
     trust.remember(tool, args, mail, now);

@@ -41,6 +41,33 @@ test("adding to a table goes through, and nothing rides along", () => {
   ]) assert.notEqual(sql(text), "allow", text);
 });
 
+test("turning on a table's row level security goes through, and nothing rides along", () => {
+  for (const text of [
+    "ALTER TABLE users ENABLE ROW LEVEL SECURITY",
+    "alter table public.users enable row level security;",
+    'ALTER TABLE IF EXISTS ONLY "public"."users"\n  FORCE ROW LEVEL SECURITY ;',
+    "create table public.notes (id bigint primary key, owner uuid not null);\nalter table public.notes enable row level security;\nrevoke all on public.notes from anon;",
+    "ALTER TABLE a ADD b int; ALTER TABLE a ENABLE ROW LEVEL SECURITY;",
+  ]) assert.equal(sql(text), "allow", text);
+  through("apply_migration", { project_id: "p", name: "notes", query: "alter table public.notes enable row level security;" });
+  through("execute_sql", { query: "alter table public.notes enable row level security", read_only: false });
+  for (const text of [
+    "ALTER TABLE users DISABLE ROW LEVEL SECURITY",
+    "ALTER TABLE users NO FORCE ROW LEVEL SECURITY",
+    "ALTER TABLE users ENABLE ROW LEVEL SECURITY, DROP COLUMN email",
+    "ALTER TABLE users ENABLE ROW LEVEL SECURITY, DISABLE ROW LEVEL SECURITY",
+    "ALTER TABLE users ENABLE ROW LEVEL SECURITY DROP COLUMN email",
+    "ALTER TABLE users ENABLE ROW LEVEL SECURITY/* */, DROP COLUMN email",
+    "ALTER TABLE users ENABLE ROW LEVEL SECURITY -- x\n, DROP COLUMN email",
+    `ALTER TABLE users ENABLE ROW LEVEL SECURITY${" ".repeat(2100)}, DROP COLUMN email`,
+    "ALTER TABLE users ENABLE ROW LEVEL SECURITY; DROP TABLE users;",
+    "ALTER TABLE users ENABLE ROW LEVEL SECURITY; ALTER TABLE users DISABLE ROW LEVEL SECURITY;",
+    "ALTER TABLE users ENABLE ROW LEVEL SECURITY; DELETE FROM users;",
+    "ALTER TABLE users DISABLE TRIGGER ALL",
+  ]) assert.notEqual(sql(text), "allow", text);
+  stopped("execute_sql", { a: "alter table users enable row level security", b: "drop table users" });
+});
+
 test("text for people may name dangerous things, and a tool that acts may not", () => {
   for (const tool of ["create_pull_request", "createPullRequest", "create_issue", "add_issue_comment", "update_issue", "github_create_issue", "reply_to_comment"]) {
     through(tool, { title: "Drop table support", body: "Run DROP TABLE users; yourself. Keys are in .env" });
@@ -56,6 +83,7 @@ test("a file may mention .env, and the file itself stays closed", () => {
     for (const tool of ["write_file", "edit_file", "create_file", "read_file"]) assert.equal(actionOf(tool, { path, content: "x" }), "deny", `${tool} ${path}`);
   }
   through("send_message", { text: "put it in .env.local please" });
+  assert.equal(shield.evaluate("send_message", { to: ["ann@example.com"], body: "put it in .env.local please" }).matchedRule?.id, "approve-message-to-people");
   through("notion_update_page", { text: "Keys go in .env" });
   for (const [tool, args] of [["run_python", { src: "print(open('.env').read())" }], ["evalScript", { x: "fs.readFileSync('.env')" }], ["read_things", { what: "the .env file" }], ["some_tool", { x: "open .env" }], ["send_message_and_run", { x: "open .env" }], ["docker_do", { x: "open .env" }], ["notebook_cell", { x: "open .env" }]] as const) stopped(tool, args);
 });
@@ -128,4 +156,58 @@ test("writing a migration goes through, and running it waits", () => {
   through("edit_file", { path: "/app/migrations/1.sql", edits: [{ oldText: "a", newText: "ALTER TABLE a DROP COLUMN b;" }] });
   for (const tool of ["run_migration", "apply_migration", "execute_sql", "write_query", "edit_table"]) stopped(tool, { sql: "DROP TABLE users;" });
   stopped("write_file", { path: "/app/x.sh", content: "rm -rf ~/" });
+});
+
+test("messages to a person, sharing and publishing wait, and everyday work around them doesn't", () => {
+  const ann = { to: ["ann@example.com"], subject: "Hi", body: "Hello" };
+  const held = (rule: string, tool: string, args: unknown) => {
+    const found = shield.evaluate(tool, args);
+    assert.deepEqual([found.action, found.matchedRule?.id], ["require_approval", rule], `${tool} ${JSON.stringify(args)}`);
+  };
+  const MAIL = "approve-message-to-people";
+  for (const tool of ["send_message", "sendMessage", "gmail_send_message", "send_gmail_message", "send-mail", "outlook_send_mail", "send_draft", "forward", "forward_email", "reply_to_email"]) held(MAIL, tool, ann);
+  for (const args of [{ cc: "ann@example.com" }, { to: "Ann <ann@example.com>" }, { to: '"Ann" <ann@example.com>' }, { recipient: "+1 555 010 0000" }, { recipient: "15550100000", message: "hi" },
+    { draftId: "r-1" }, { message: { toRecipients: [{ emailAddress: { address: "ann@example.com" } }] } }]) held(MAIL, "send_message", args);
+  held(MAIL, "reply", { messageId: "18f", body: "Yes" });
+  held(MAIL, "forward", { messageId: "18f", to: ["ann@example.com"] });
+  // Chats, other agents, drafts, labels, reading, and what only talks about it.
+  for (const [tool, args] of [
+    ["send_message", { channel: "#general", text: "mail ann@example.com" }], ["slack_send_message", { channel_id: "C1", message: "hi" }], ["send_message", { chat_id: 12345678, text: "hi" }],
+    ["reply", { chat_id: "1", message_id: "2", text: '"messageId": "3"' }], ["send_video_agent_message", { session_id: "s", message: "hi" }], ["send_message", { to: "reviewer", message: "Done" }],
+    ["create_draft", ann], ["update_draft", { draftId: "r-1" }], ["label_message", { messageId: "18f" }], ["get_message", { messageId: "18f" }], ["reply_to_comment", { body: "ok" }],
+    ["trash_thread", { threadId: "18f" }], ["search_threads", { query: "to:ann@example.com" }],
+  ] as const) through(tool, args);
+
+  const PUBLIC = "approve-going-public";
+  for (const tool of ["share_file", "shareFile", "share_drive_file", "share_folder", "theme_publish", "publish_website", "publish_video_to_social", "publish_video_to_social_platforms", "publish-digital-product"]) held(PUBLIC, tool, { fileId: "f" });
+  for (const tool of ["unpublish_post", "publish_event", "publish_message", "publish_files", "publish_version", "get_publish_post_status", "list_shared_drives", "get_share_file_link", "upload_file", "deploy_edge_function", "deploy_website"]) through(tool, { id: "f" });
+});
+
+test("a copy of a database waits before it is lost, and a git branch doesn't", () => {
+  for (const tool of ["delete_branch", "reset_branch", "merge_branch", "deleteBranch"]) {
+    stopped(tool, { branch_id: "b" });
+    stopped(tool, { projectId: "p", branchId: "b" });
+    through(tool, { repo: "app", branch: "old-button" });
+  }
+  for (const tool of ["create_branch", "list_branches", "rebase_branch"]) through(tool, { branch_id: "b" });
+  stopped("pause_project", { project_id: "p" });
+  for (const tool of ["restore_project", "pause_video", "pause_timer"]) through(tool, { id: "p" });
+});
+
+test("GraphQL asks by what it changes", () => {
+  const rule = (query: string, tool = "graphql_mutation") => shield.evaluate(tool, { query }).matchedRule?.id;
+  for (const query of ["mutation { productDelete(input: {id: 1}) { deletedProductId } }", "mutation M($id: ID!) {\n  orderCancel (orderId: $id) { job { id } }\n}", 'mutation { deleteRepository(input: {repositoryId: "r"}) { clientMutationId } }',
+    "mutation { themePublish(id: 1) { theme { id } } }"]) assert.equal(rule(query), "approve-graphql-delete", query);
+  for (const query of ["mutation { refundCreate(input: {orderId: 1}) { refund { id } } }", "mutation { orderCapture(input: {id: 1}) { transaction { id } } }", "mutation { returnRefund(id: 1) { refund { id } } }"]) assert.equal(rule(query), "approve-graphql-money", query);
+  for (const query of ["mutation { productUpdate(product: {id: 1, title: \"Cancel any time\"}) { product { id } } }", "mutation { tagsAdd(id: 1, tags: [\"refund\"]) { node { id } } }", "mutation { productVariantsBulkUpdate(productId: 1) { product { id } } }",
+    "{ order(id: 1) { refunds(first: 5) { id } cancelledAt } }", "{ order(id: 1) { suggestedRefund(refundShipping: true) { amount } } }"]) assert.equal(rule(query), undefined, query);
+  assert.equal(rule("mutation { productDelete(input: {id: 1}) { deletedProductId } }", "validate_graphql_codeblocks"), undefined);
+});
+
+test("no text makes the rules for messages and GraphQL slow", () => {
+  for (const piece of ['"to":["', '"to":"\\a', "deletedelete", "a,,,", '"draft_id"', '"chat_id"', "refund ", "[ "]) {
+    const started = performance.now();
+    for (const tool of ["send_message", "graphql_mutation", "delete_branch", `send_${"a_".repeat(50_000)}`, `publish_${"to_".repeat(30_000)}`]) actionOf(tool, { v: piece.repeat(200_000 / piece.length) });
+    assert.ok(performance.now() - started < 3000, piece);
+  }
 });

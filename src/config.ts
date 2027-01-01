@@ -21,7 +21,9 @@ const ALWAYS = r`${GAP}WHERE${GAP}(1\s{0,9}=\s{0,9}1|TRUE)`;
 // In the JSON text a line break is the two characters \n, and a quote has a \ in front.
 const SOFT_GAP = r`(?:\s|\\[nrt]){1,20}`;
 const ONLY_ADDS = r`${SOFT_GAP}(IF${SOFT_GAP}EXISTS${SOFT_GAP})?(ONLY${SOFT_GAP})?[\w."\x60\[\]\\]{1,200}?${SOFT_GAP}ADD\b(?![^;]{0,2000}\b(DROP|ALTER|RENAME|MODIFY|CHANGE|TRUNCATE|REMOVE|DISCARD|EXCHANGE|DELETE)\b)([^;,]|,(?=(?:\s|\\[nrt]){0,20}(ADD\b|\d))){1,2000}(;|$|"\s{0,5}[,}])`;
-const DESTRUCTIVE_SQL = r`(\b(DROP${GAP}(TABLE|DATABASE|SCHEMA)|TRUNCATE${GAP}TABLE|ALTER${GAP}TABLE(?!${ONLY_ADDS})|DELETE${GAP}FROM${GAP}${NAME}(${ALWAYS})?${STATEMENT_END}|(DROP|TRUNCATE|ALTER|DELETE${GAP}FROM)${HIDES}|DELETE${TOO_MANY})|"sql"\s*:\s*"\s*TRUNCATE${GAP}${NAME})`;
+// Turning on row level security only makes a table harder to read. Nothing else may be in the same statement.
+const ONLY_LOCKS = r`${SOFT_GAP}(IF${SOFT_GAP}EXISTS${SOFT_GAP})?(ONLY${SOFT_GAP})?[\w."\x60\[\]\\]{1,200}?${SOFT_GAP}(ENABLE|FORCE)${SOFT_GAP}ROW${SOFT_GAP}LEVEL${SOFT_GAP}SECURITY(?:\s|\\[nrt]){0,20}(;|$|"\s{0,5}[,}])`;
+const DESTRUCTIVE_SQL = r`(\b(DROP${GAP}(TABLE|DATABASE|SCHEMA)|TRUNCATE${GAP}TABLE|ALTER${GAP}TABLE(?!${ONLY_ADDS}|${ONLY_LOCKS})|DELETE${GAP}FROM${GAP}${NAME}(${ALWAYS})?${STATEMENT_END}|(DROP|TRUNCATE|ALTER|DELETE${GAP}FROM)${HIDES}|DELETE${TOO_MANY})|"sql"\s*:\s*"\s*TRUNCATE${GAP}${NAME})`;
 // Without the word TABLE it could be plain English, so this one is only for tools that run SQL, and for a whole statement.
 const SQL_TOOL = r`^(?!.*(search|docs)).*(sql|quer|exec|migrat|db|database|statement)`;
 const TABLES = r`(ONLY${GAP})?${NAME}(\s*\*)?(\s*,\s*(ONLY${GAP})?${NAME}(\s*\*)?){0,50}`;
@@ -83,10 +85,26 @@ const VITAL =
 const WORDS = `(?:(?!(?:from|in|on|at|by|to|of|for|as|with|using|via|and|or)[^a-z0-9])[a-z0-9]+${SEP}){0,4}`;
 const NAME_END = `(?=[^a-z0-9]*$|${SEP}(?:by|for|in|with|using|via|and|or|permanently|force|now|async|sync|bulk|batch|tool|v?[0-9]+)(?![a-z0-9]))`;
 const VITAL_DELETE =
-  `(?<![a-z0-9])(?:(?:${DELETES}${SEP}${WORDS}${VITAL}|cancel${SEP}${WORDS}subscriptions?)${NAME_END}|` +
+  `(?<![a-z0-9])(?:(?:${DELETES}${SEP}${WORDS}${VITAL}|cancel${SEP}${WORDS}subscriptions?|pause${SEP}projects?)${NAME_END}|` +
   // Taking a user off a card is ordinary, and out of a group isn't.
   `(?!remove)${DELETES}${SEP}${WORDS}${VITAL}${SEP}from(?![a-z0-9])|remove${SEP}${WORDS}${VITAL}${SEP}from${SEP}${WORDS}${VITAL}${NAME_END}|` +
   `${VITAL}${SEP}${DELETES}${NAME_END})`;
+
+// Tools that reach people or the public. Only what is hard to take back asks: a post in a chat channel, a deploy and the trash don't.
+const MAIL_TOOL = `(?<![a-z0-9])(?:send${SEP}(?!e?mail)(?:[a-z0-9]+${SEP}){0,3}?(?:messages?|e?mails?|drafts?|reply)|send${SEP}mail|send${SEP}draft(?:${SEP}e?mail)?|(?:reply|forward)(?:${SEP}(?:all|to|e?mail|message|thread)){0,3})[^a-z0-9]*$`;
+/** An email address or a phone number as the one who gets it, or the message to send or answer. In a chat, such as Telegram, that is a message in a chat you share. */
+const TO_PERSON =
+  r`("((to|cc|bcc)_?)?(to|cc|bcc|recipients?|address|e?mail(_?address)?|phone(_?number)?|number)"\s{0,5}:\s{0,5}(\[\s{0,5}){0,2}"(([^"@\\]|\\.){0,100}@[\w-]|\+?\d[\d ()-]{5,20}")|` +
+  r`^\s{0,5}\{(?![^]{0,20000}?"(chat|channel)_?id"\s{0,5}:)[^]{0,1000000}?"(draft|message|e?mail)_?id"\s{0,5}:)`;
+const GOES_PUBLIC =
+  `(?<![a-z0-9])(?:share${SEP}(?:[a-z0-9]+${SEP}){0,2}(?:files?|folders?|drives?|docs?|documents?|sheets?|spreadsheets?)|` +
+  `publish${SEP}(?:[a-z0-9]+${SEP}){0,2}?(?:videos?|posts?|websites?|sites?|themes?|products?|articles?|packages?)(?:${SEP}to${SEP}[a-z0-9]+(?:${SEP}[a-z0-9]+)?)?|(?:website|site|theme)${SEP}publish)[^a-z0-9]*$`;
+// A branch with an id is a copy of a database. One in git has a name, and deleting that is everyday work.
+const DATA_BRANCH = `(?<![a-z0-9])(?:delete|reset|merge)${SEP}(?:[a-z0-9]+${SEP}){0,2}branch[^a-z0-9]*$`;
+const GRAPHQL = "^(?!.*(?:search|docs|schema|introspect|validat)).*(?:graphql|gql)";
+const CALLED = r`[\s,]{0,20}\(`;
+const GRAPHQL_LOSES = r`\b(delete[a-z]{1,60}|[a-z]{1,60}(delete|cancel)|themePublish|bulkOperationRunMutation)${CALLED}`;
+const GRAPHQL_MONEY = r`\b(refund(?!s(?![a-z]))[a-z]{1,60}|[a-z]{1,60}((?<!suggested)refund|capture|void)|[a-z]{0,60}payout[a-z]{0,60}create)${CALLED}`;
 
 export const DEFAULT_CONFIG: HaltwingConfig = {
   workspace: "default",
@@ -204,6 +222,45 @@ export const DEFAULT_CONFIG: HaltwingConfig = {
       action: "require_approval",
       description: "Require human approval before sending external emails or bulk messages",
       toolPattern: "(send_email|bulk_email|broadcast|send_sms)",
+      severity: "medium",
+    },
+    {
+      id: "approve-graphql-delete",
+      action: "require_approval",
+      description: "Hold GraphQL changes that delete or cancel something, or that go live in a shop",
+      toolPattern: GRAPHQL,
+      argPattern: GRAPHQL_LOSES,
+      severity: "high",
+    },
+    {
+      id: "approve-graphql-money",
+      action: "require_approval",
+      description: "Hold GraphQL changes that refund or take money",
+      toolPattern: GRAPHQL,
+      argPattern: GRAPHQL_MONEY,
+      severity: "high",
+    },
+    {
+      id: "approve-data-branch",
+      action: "require_approval",
+      description: "Hold deleting, resetting or merging a copy of a database",
+      toolPattern: DATA_BRANCH,
+      argPattern: r`"branch_?id"\s{0,5}:`,
+      severity: "high",
+    },
+    {
+      id: "approve-going-public",
+      action: "require_approval",
+      description: "Hold sharing a file with someone, and publishing something for everyone",
+      toolPattern: GOES_PUBLIC,
+      severity: "high",
+    },
+    {
+      id: "approve-message-to-people",
+      action: "require_approval",
+      description: "Hold messages to an email address or a phone number, and replies to an email",
+      toolPattern: MAIL_TOOL,
+      argPattern: TO_PERSON,
       severity: "medium",
     },
   ],

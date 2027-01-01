@@ -473,10 +473,10 @@ const LOOKS_UP = /^(get|list|search|retrieve|read|fetch|find|view|show|count|des
 const CHANGES = /^(create|update|delete|send|pay|void|finalize|cancel|make|issue|process|add|remove|set|run|execute|capture|confirm|approve|submit)$/;
 const DOES: Record<string, string> = {
   delete: "deletes", remove: "removes", destroy: "destroys", drop: "deletes", purge: "deletes", terminate: "ends", deactivate: "switches off",
-  suspend: "switches off", wipe: "erases", erase: "erases", truncate: "empties", cancel: "cancels",
+  suspend: "switches off", wipe: "erases", erase: "erases", truncate: "empties", cancel: "cancels", pause: "pauses",
 };
 /** These can often be switched on again. */
-const MILD = ["deactivate", "suspend", "cancel"];
+const MILD = ["deactivate", "suspend", "cancel", "pause"];
 const JOINS = /^(from|by|for|in|with|using|via|and|or|permanently|force|now|async|sync|bulk|batch|tool|v?\d+)$/;
 
 /** The one thing a call names, such as an id. With more than one, the agent could pick which one is shown here. */
@@ -583,9 +583,10 @@ const ADDRESS = /^([\w.+-]{1,64}@[\w.-]{1,100}\.[a-z]{2,20}|\+?[\d ()-]{6,20})$/
 
 function explainMessage(toolName: string, args: unknown): Finding {
   const words = wordsOf(toolName);
-  const kind = words.includes("sms") ? "a text message" : words.includes("email") || words.includes("emails") ? "an email" : "a message";
+  const kind = words.includes("sms") ? "a text message" : words.some((w) => /^e?mails?$/.test(w)) ? "an email" : "a message";
+  const verb = words.includes("forward") ? "forwards" : "sends";
   const bulk = words.some((w) => /^(bulk|broadcasts?)$/.test(w));
-  const to = valuesNamed(args, /^(to|cc|bcc|recipients?|phone(_?numbers?)?|e?mails?)$/i)
+  const to = valuesNamed(args, /^((to|cc|bcc)_?)?(to|cc|bcc|recipients?|phone(_?numbers?)?|e?mails?|(e?mail_?)?address)$/i)
     .flatMap((v) => stringsIn(v))
     .flatMap((v) => v.split(/[,;]/))
     .map((v) => v.trim())
@@ -595,10 +596,47 @@ function explainMessage(toolName: string, args: unknown): Finding {
   const many = bulk || to.length > 10;
   const who = bulk ? " to many people at once" : one ? ` to ${quoted(one)}` : known && to.length > 1 ? ` to ${to.length} addresses` : "";
   return {
-    danger: many, rank: many ? 58 : 35, does: `Going by its name, this sends ${kind}${who}.`,
+    danger: many, rank: many ? 58 : 35, does: `Going by its name, this ${verb} ${kind}${who}.`,
     undo: "No. A message that was sent can't be taken back.",
     approveIf: "you asked for this message, and you read who gets it and what it says.",
   };
+}
+
+/** Sharing a file, or putting something where everyone can see it. */
+function explainPublic(toolName: string, args: unknown): Finding {
+  const words = wordsOf(toolName);
+  if (words.includes("share")) {
+    const open = valuesNamed(args, /^(permission_?id|type|access|visibility)$/i).some((v) => typeof v === "string" && /^(anyone\w{0,20}|public)$/i.test(v));
+    const to = valuesNamed(args, /^(e?mail(_?address)?|to|recipients?)$/i).flatMap((v) => stringsIn(v));
+    const one = to.length === 1 && ADDRESS.test(to[0]) ? nameOf(to[0]) : "";
+    return {
+      danger: open, rank: open ? 57 : 34,
+      does: `Going by its name, this shares a file${open ? " with everyone who has the link" : one ? ` with ${quoted(one)}` : ""}.`,
+      undo: "Only in part. You can stop sharing, but not take back what was seen or copied.", approveIf: "you asked for this, and the call below names the right file and the right people.",
+    };
+  }
+  return {
+    danger: false, rank: 33, does: "Going by its name, this publishes something for everyone to see.",
+    undo: "Only in part. You can often take it down, but not what was seen or copied.", approveIf: "you asked for this, and it's ready for everyone to see.",
+  };
+}
+
+function explainBranch(toolName: string): Finding {
+  const words = wordsOf(toolName);
+  const sure = "and the call below names the right branch.";
+  if (words.includes("merge")) {
+    return { danger: false, rank: 36, does: "Going by its name, this brings the changes of a database branch into the main database.", undo: CANT_TELL, approveIf: `you tested these changes, ${sure}` };
+  }
+  return {
+    danger: true, rank: 66, does: `Going by its name, this ${words.includes("reset") ? "resets" : "deletes"} a copy of a database, with the data in it.`,
+    undo: "Haltwing can't tell. Expect that it can't be undone.", approveIf: `you know that nobody needs the data in it, ${sure}`,
+  };
+}
+
+function explainGraphql(money: boolean): Finding {
+  return money
+    ? { danger: true, rank: 69, does: "Gives money back or takes it, through GraphQL.", undo: "No. Money that has moved is hard to get back.", approveIf: "you asked for this, and the call below says the right order and amount." }
+    : { danger: true, rank: 65, does: "Deletes or cancels something, or changes what is live, through GraphQL.", undo: "Haltwing can't tell. Expect that it can't be undone.", approveIf: "you asked for this, and the call below names the right thing." };
 }
 
 // ---- All together
@@ -644,6 +682,8 @@ export function explainCall(call: HeldCall): DecisionHelp {
     }
     for (const [id, explain] of [
       ["approve-destructive-tool", explainDelete], ["approve-money-movement", explainMoney], ["approve-bulk-outbound", explainMessage],
+      ["approve-message-to-people", explainMessage], ["approve-going-public", explainPublic], ["approve-data-branch", explainBranch],
+      ["approve-graphql-delete", () => explainGraphql(false)], ["approve-graphql-money", () => explainGraphql(true)],
     ] as const) {
       const finding = matched(id) ? explain(toolName, args) : null;
       if (finding) findings.push(finding);

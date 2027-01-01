@@ -63,6 +63,16 @@ test("every default rule has help with the real target in it", () => {
     ["approve-bulk-outbound", "send_email", { to: "ann@example.com", body: "hi" }, CHECK, 'Going by its name, this sends an email to "ann@example.com".', /^No\./],
     ["approve-bulk-outbound", "send_sms", { to: ["+15550100000", "+15550100001"] }, CHECK, "Going by its name, this sends a text message to 2 addresses.", /^No\./],
     ["approve-bulk-outbound", "broadcast_message", {}, DANGER, "Going by its name, this sends a message to many people at once.", /^No\./],
+    ["approve-message-to-people", "send_message", { to: ["ann@example.com"], body: "hi" }, CHECK, 'Going by its name, this sends a message to "ann@example.com".', /^No\./],
+    ["approve-message-to-people", "forward", { messageId: "1", to: ["ann@example.com", "bob@example.com"] }, CHECK, "Going by its name, this forwards a message to 2 addresses.", /^No\./],
+    ["approve-going-public", "share_file", { fileId: "f", emailAddress: "ann@example.com", role: "reader" }, CHECK, 'Going by its name, this shares a file with "ann@example.com".', /not take back/],
+    ["approve-going-public", "share_file", { fileId: "f", permissionId: "anyoneWithLink" }, DANGER, "Going by its name, this shares a file with everyone who has the link.", /not take back/],
+    ["approve-going-public", "theme_publish", {}, CHECK, "Going by its name, this publishes something for everyone to see.", /not what was seen/],
+    ["approve-data-branch", "delete_branch", { branch_id: "b" }, DANGER, "Going by its name, this deletes a copy of a database, with the data in it.", /can't be undone/],
+    ["approve-data-branch", "merge_branch", { branch_id: "b" }, CHECK, "Going by its name, this brings the changes of a database branch into the main database.", /can't tell/],
+    ["approve-destructive-tool", "pause_project", { project_id: "shop" }, CHECK, 'Going by its name, this pauses a project: "shop".', /can't tell/],
+    ["approve-graphql-delete", "graphql_mutation", { query: "mutation { productDelete(input: {id: 1}) { id } }" }, DANGER, "Deletes or cancels something, or changes what is live, through GraphQL.", /can't be undone/],
+    ["approve-graphql-money", "graphql_mutation", { query: "mutation { refundCreate(input: {}) { id } }" }, DANGER, "Gives money back or takes it, through GraphQL.", /^No\./],
   ];
   for (const [rule, tool, args, verdict, does, undo] of cases) {
     const h = help(tool, args, rule);
